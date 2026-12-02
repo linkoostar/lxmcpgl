@@ -185,6 +185,18 @@ async function loadTools() {
     else if (t.tool_type === 'read') td3.innerHTML = '<span class="tag ok">read</span>';
     else td3.innerHTML = '<span class="muted">-</span>';
 
+    // 数据维度列：基于 sync 时自动计算的 shop_scope_suggest（schema 是否声明店铺字段）。
+    // 店铺维度 = 调用须带白名单内店铺参数；全局数据 = 无店铺字段，受限运营默认被
+    // shop_unreviewed 拦截，确需开放才在「店铺隔离」里设 global_safe（例外清单）。
+    const tdDim = document.createElement('td');
+    if (t.shop_scope_suggest === 'shop_scoped') {
+      tdDim.innerHTML = '<span class="tag ok" title="schema 声明了店铺字段：调用必须携带用户店铺白名单内的店铺参数">店铺维度</span>';
+    } else if (t.shop_scope_suggest === 'global_safe') {
+      tdDim.innerHTML = '<span class="tag" style="color:#7c3aed;border-color:#7c3aed" title="schema 无店铺字段，返回全 ERP 级数据（产品库/供应商/汇率等）。受限运营默认不可调（shop_unreviewed），确需开放才设为 global_safe">全局数据</span>';
+    } else {
+      tdDim.innerHTML = '<span class="muted" title="尚未同步 schema 或建议值未生成，重新执行一次工具同步即可">-</span>';
+    }
+
     const tdScope = document.createElement('td');
     const sel = document.createElement('select');
     sel.style.width = '100px';
@@ -248,11 +260,11 @@ async function loadTools() {
     detail.onclick = () => showToolDetail(t.upstream, t.tool_id);
     td5.append(toggle, detail);
 
-    tr.append(td0, td1, tdUp, td2, td3, tdScope, td4, td5);
+    tr.append(td0, td1, tdUp, td2, td3, tdDim, tdScope, td4, td5);
     tbody.appendChild(tr);
   }
   if (!data.items.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:30px">暂无数据，点击右上角「同步工具」从上游拉取</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:30px">暂无数据，点击右上角「同步工具」从上游拉取</td></tr>';
   }
   updateBatchBar();
 }
