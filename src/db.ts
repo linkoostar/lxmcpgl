@@ -11,6 +11,16 @@ import { config, DEFAULT_UPSTREAM_URL, classifyByName } from './config.js';
 export const SHOP_PARAM_KEYS = new Set<string>([
   // sid 本身及其复数
   'sid', 'sids',
+  // 领星部分工具用 sid_list / sidList（camelCase）命名店铺列表
+  // （inventory_detail_list、awd_inbound_list、settlement_vc_invoice_list、sta_openapi_task_list 等，
+  // 不加会被 schema 扫描误判为「无店铺参数」→ 受限运营被 shop_unreviewed 拦截）
+  'sid_list', 'sidlist',
+  // 领星变体命名（2026-12-02 全量 schema 扫描核实）：
+  // sids_arr      — logistics_logistics_reconciliation_list（头程对账）
+  // storeId(s)    — amazon_after_sales_order_list 描述明确「sellers[].sid 用于 storeIds」
+  // storeIdList   — platform_warehouse_full_stock / wfs_stock_v2_list 等平台店铺工具
+  // bakStoreIdList — sales_restock_shortage_list / sales_stock_board_list
+  'sids_arr', 'storeid', 'storeids', 'storeidlist', 'bakstoreidlist',
   // 亚马逊 Store ID（纯数字，如 3894542930）
   'store_id', 'store_ids',
   // shop 别名（部分上游用 shop_id 代替 sid）
