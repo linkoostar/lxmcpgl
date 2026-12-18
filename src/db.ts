@@ -237,9 +237,10 @@ export function initDb(): void {
       last_used_at TEXT DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS user_tools (
-      user_id INTEGER NOT NULL,
-      tool_id TEXT NOT NULL,
-      PRIMARY KEY (user_id, tool_id)
+      user_id  INTEGER NOT NULL,
+      upstream TEXT NOT NULL DEFAULT '',
+      tool_id  TEXT NOT NULL,
+      PRIMARY KEY (user_id, upstream, tool_id)
     );
     CREATE TABLE IF NOT EXISTS shops (
       sid       TEXT PRIMARY KEY,
@@ -341,6 +342,7 @@ function migrate(): void {
   db.exec(`UPDATE user_tools SET upstream = 'lingxing' WHERE upstream IS NULL OR upstream = ''`);
   db.exec(`UPDATE user_shops SET upstream = 'lingxing' WHERE upstream IS NULL OR upstream = ''`);
   db.exec(`UPDATE call_logs  SET upstream = 'lingxing' WHERE upstream IS NULL`);
+  migrateUserToolsCompositePk();
 
   // ===== call_logs 加 cost_credits 列 =====
   // 调用记录里直接带上本次 credits 消耗，前端表格和 CSV 导出都能直接用，
@@ -502,6 +504,44 @@ function migrateToolsCompositePk(): void {
   tx();
 }
 
+/**
+ * 把旧版 user_tools(user_id, tool_id) 迁移为 (user_id, upstream, tool_id) 复合主键。
+ * 旧表无法区分上游：按 tools 表把每条白名单展开到该 tool_id 实际所属的所有 upstream，
+ * 保持迁移前的授权语义不丢失；新写入一律按 (upstream, tool_id) 精确存储。
+ */
+function migrateUserToolsCompositePk(): void {
+  const info = db.prepare('PRAGMA table_info(user_tools)').all() as Array<{ name: string; pk: number }>;
+  const pkCols = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+  if (pkCols.length === 3 && pkCols[0] === 'user_id' && pkCols[1] === 'upstream' && pkCols[2] === 'tool_id') return;
+  console.log('[db] 迁移 user_tools 表主键 -> (user_id, upstream, tool_id)');
+  const tx = db.transaction(() => {
+    db.exec(`DROP TABLE IF EXISTS user_tools_new`);
+    db.exec(`
+      CREATE TABLE user_tools_new (
+        user_id  INTEGER NOT NULL,
+        upstream TEXT NOT NULL DEFAULT '',
+        tool_id  TEXT NOT NULL,
+        PRIMARY KEY (user_id, upstream, tool_id)
+      )
+    `);
+    db.exec(`
+      INSERT OR IGNORE INTO user_tools_new (user_id, upstream, tool_id)
+      SELECT ut.user_id, t.upstream, ut.tool_id
+      FROM user_tools ut JOIN tools t ON t.tool_id = ut.tool_id
+    `);
+    db.exec(`
+      INSERT OR IGNORE INTO user_tools_new (user_id, upstream, tool_id)
+      SELECT ut.user_id, COALESCE(NULLIF(ut.upstream, ''), 'lingxing'), ut.tool_id
+      FROM user_tools ut
+      WHERE NOT EXISTS (SELECT 1 FROM tools t WHERE t.tool_id = ut.tool_id)
+    `);
+    db.exec(`DROP TABLE user_tools`);
+    db.exec(`ALTER TABLE user_tools_new RENAME TO user_tools`);
+  });
+  tx();
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_user_tools_user ON user_tools(user_id)`);
+}
+
 /** 老数据兜底：按工具名中的动词分词判断读写类型（分类实现见 config.ts） */
 function backfillToolTypes(): void {
   const rows = (db.prepare("SELECT upstream, tool_id FROM tools WHERE tool_type IS NULL OR tool_type = ''").all() as Array<{ upstream: string; tool_id: string }>);
@@ -588,13 +628,14 @@ function seed(): void {
     admin_username: config.adminUsername,
     admin_password_hash: hashPassword(config.adminPassword),
     last_sync_at: '',
-    block_write: '0',
+    block_write: '1',
     // 默认权限模板 —— 新增运营用户时自动继承
     // 安全起步：先 all_tools=0 + all_shops=0（锁死工具和店铺，白名单逐步开放）。
     // 之前是 default_shops_all=1（全店铺），sync 后运营静默拿到所有店铺数据，严重越权。
     default_tools_all: '0',
     default_shops_all: '0',
     default_tools: '[]',
+    default_tool_keys: '[]',
     default_shops: '[]',
   };
   const stmt = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
@@ -690,24 +731,43 @@ export function setToolShopScope(upstream: string, toolId: string, scope: 'unrev
 }
 
 /**
- * 按下游暴露名解析工具，且只在 allowedUpstreams 范围内查找（fail-closed）。
- * 多上游存在同名工具时，tools/list 会暴露 `upstream__name` 限定名，这里两种都支持。
+ * 按下游暴露名解析工具，且只在 allowedUpstreams + allowedToolKeys 范围内查找（fail-closed）。
+ * 解析口径与 tools/list 完全一致：先按调用者可见集合（启用 + 上游范围 + (upstream, tool_id) 白名单）
+ * 过滤，再对「可见集合内的重名」加 `upstream__` 前缀 —— 避免 tools/list 里能看到的工具调用时解析不到。
+ * allowedToolKeys 形如 `upstream::tool_id`（null/undefined = 不做工具白名单过滤）。
  */
-export function getToolByExposedName(name: string, allowedUpstreams: string[]): ToolRow | undefined {
+export function getToolByExposedName(
+  name: string,
+  allowedUpstreams: string[],
+  allowedToolKeys?: Set<string> | null
+): ToolRow | undefined {
   if (!allowedUpstreams.length) return undefined;
   const ph = allowedUpstreams.map(() => '?').join(',');
-  const exact = db
-    .prepare(`SELECT * FROM tools WHERE exposed_name = ? AND enabled = 1 AND upstream IN (${ph})`)
-    .all(name, ...allowedUpstreams) as ToolRow[];
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) return undefined; // 同名跨上游，必须用限定名
+  let rows = db
+    .prepare(`SELECT * FROM tools WHERE enabled = 1 AND upstream IN (${ph})`)
+    .all(...allowedUpstreams) as ToolRow[];
+  if (allowedToolKeys) {
+    rows = rows.filter((r) => allowedToolKeys.has(userToolKey(r.upstream ?? '', r.tool_id)));
+  }
+  const exposedOf = (r: ToolRow) => r.exposed_name ?? r.tool_id;
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    const e = exposedOf(r);
+    counts.set(e, (counts.get(e) ?? 0) + 1);
+  }
+  const matches = rows.filter((r) => {
+    const e = exposedOf(r);
+    return (counts.get(e) ?? 0) > 1 ? name === `${r.upstream}__${e}` : name === e;
+  });
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) return undefined;
+  // 兼容显式限定名（即使当前可见集合内没有同名冲突，也接受 `upstream__name`）
   for (const up of allowedUpstreams) {
     const prefix = `${up}__`;
     if (!name.startsWith(prefix)) continue;
-    const row = db
-      .prepare('SELECT * FROM tools WHERE upstream = ? AND exposed_name = ? AND enabled = 1')
-      .get(up, name.slice(prefix.length)) as ToolRow | undefined;
-    if (row) return row;
+    const rest = name.slice(prefix.length);
+    const hit = rows.find((r) => r.upstream === up && exposedOf(r) === rest);
+    if (hit) return hit;
   }
   return undefined;
 }
@@ -775,10 +835,57 @@ export function listUsers(): UserRow[] {
   return db.prepare('SELECT * FROM users ORDER BY id').all() as UserRow[];
 }
 
+/** 权限点 key：按 (upstream, tool_id) 精确标识一个工具授权 */
+export function userToolKey(upstream: string, toolId: string): string {
+  return `${upstream}::${toolId}`;
+}
+
+/** 解析 `upstream::tool_id` 形式的 key；不含分隔符时返回 null（按旧版裸 tool_id 处理） */
+export function parseUserToolKey(key: string): { upstream: string; tool_id: string } | null {
+  const i = key.indexOf('::');
+  if (i <= 0) return null;
+  return { upstream: key.slice(0, i), tool_id: key.slice(i + 2) };
+}
+
+/** 把旧版裸 tool_id 列表解析成 `upstream::tool_id` 列表（按 tools 表实际所属 upstream 展开） */
+export function resolveToolKeys(toolIds: string[]): string[] {
+  const ids = [...new Set(toolIds.map(String).filter(Boolean))];
+  if (ids.length === 0) return [];
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  // 分段查询，避免 SQLite 变量数上限
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    const ph = chunk.map(() => '?').join(',');
+    const rows = db
+      .prepare(`SELECT DISTINCT upstream, tool_id FROM tools WHERE tool_id IN (${ph})`)
+      .all(...chunk) as Array<{ upstream: string; tool_id: string }>;
+    for (const r of rows) {
+      const k = userToolKey(r.upstream, r.tool_id);
+      if (!seen.has(k)) { seen.add(k); keys.push(k); }
+    }
+  }
+  // tools 表里已不存在的历史 tool_id：保留原样（存到空 upstream 下，不会匹配任何真实工具，仅便于管理员看到）
+  const foundIds = new Set(keys.map((k) => parseUserToolKey(k)!.tool_id));
+  for (const id of ids) {
+    if (foundIds.has(id)) continue;
+    const k = userToolKey('', id);
+    if (!seen.has(k)) { seen.add(k); keys.push(k); }
+  }
+  return keys;
+}
+
+/** 用户被授予的工具 key 列表（`upstream::tool_id`） */
+export function getUserToolKeys(userId: number): string[] {
+  return (
+    db.prepare('SELECT upstream, tool_id FROM user_tools WHERE user_id = ?').all(userId) as Array<{ upstream: string; tool_id: string }>
+  ).map((r) => userToolKey(r.upstream ?? '', r.tool_id));
+}
+
 export function getUserToolIds(userId: number): string[] {
-  return (db.prepare('SELECT tool_id FROM user_tools WHERE user_id = ?').all(userId) as Array<{ tool_id: string }>).map(
-    (r) => r.tool_id
-  );
+  return (
+    db.prepare('SELECT DISTINCT tool_id FROM user_tools WHERE user_id = ?').all(userId) as Array<{ tool_id: string }>
+  ).map((r) => r.tool_id);
 }
 
 export function getUserShopIds(userId: number): string[] {
@@ -787,12 +894,27 @@ export function getUserShopIds(userId: number): string[] {
   );
 }
 
+/**
+ * 覆盖写入用户工具白名单（按 (upstream, tool_id) 存储）。
+ * 入参兼容：
+ *  - `upstream::tool_id`（精确授权，推荐）
+ *  - 裸 tool_id（旧版语义：按 tools 表展开到该 tool_id 实际所属的全部 upstream）
+ */
 export function setUserTools(userId: number, toolIds: string[]): void {
   const del = db.prepare('DELETE FROM user_tools WHERE user_id = ?');
-  const ins = db.prepare('INSERT OR IGNORE INTO user_tools (user_id, tool_id) VALUES (?, ?)');
+  const ins = db.prepare('INSERT OR IGNORE INTO user_tools (user_id, upstream, tool_id) VALUES (?, ?, ?)');
+  const keys: string[] = [];
+  for (const raw of toolIds.map(String)) {
+    const parsed = parseUserToolKey(raw);
+    if (parsed) keys.push(raw);
+    else keys.push(...resolveToolKeys([raw]));
+  }
   const tx = db.transaction(() => {
     del.run(userId);
-    for (const t of toolIds) ins.run(userId, t);
+    for (const k of keys) {
+      const p = parseUserToolKey(k)!;
+      ins.run(userId, p.upstream, p.tool_id);
+    }
   });
   tx();
 }
@@ -817,6 +939,16 @@ export function getReadToolIds(): string[] {
   return (db.prepare('SELECT DISTINCT tool_id FROM tools WHERE tool_type = ?').all('read') as Array<{ tool_id: string }>).map(
     (r) => r.tool_id
   );
+}
+
+/** 全部 read 工具的 (upstream, tool_id) 权限 key */
+export function getReadToolKeys(): string[] {
+  return (
+    db.prepare("SELECT upstream, tool_id FROM tools WHERE tool_type = 'read' ORDER BY upstream, tool_id").all() as Array<{
+      upstream: string;
+      tool_id: string;
+    }>
+  ).map((r) => userToolKey(r.upstream ?? '', r.tool_id));
 }
 
 export function getToolCountByType(): { read: number; write: number; other: number } {

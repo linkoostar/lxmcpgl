@@ -8,8 +8,11 @@
  */
 
 import type { UpstreamClient } from './upstream.js';
-import { withExternalSignal } from './upstream.js';
+import { withExternalSignal, UpstreamError } from './upstream.js';
 import { classifyByName } from './config.js';
+
+/** 诊断日志开关：默认关闭，仅 GW_DIAG=1 时打印上游原始响应结构 */
+const GW_DIAG = process.env.GW_DIAG === '1' || process.env.GW_DIAG === 'true';
 
 /** upstream 配置行（从 upstreams 表读） */
 export interface UpstreamConfig {
@@ -169,7 +172,15 @@ function extractEmbeddedJson(text: string): any | null {
   return null;
 }
 
-function detectBizErrorInContent(content: Array<{ type: string; text?: string }>): UpstreamErrorInfo | null {
+type BizErrorMode = 'lingxing-meta' | 'flat-mcp';
+
+/**
+ * 业务错误检测 —— 按 adapter 区分成功码口径：
+ *  - lingxing-meta：领星双层响应（外层 code=1 成功 / 内层 code !== 1 失败）
+ *  - flat-mcp：其他扁平 MCP 上游；成功码可能是 0 / 1 / 200，业务对象本身也可能带数字 code 字段。
+ *    因此只在「显式失败标记」或「明显的响应信封 + 非成功码」时才判业务错误。
+ */
+function detectBizErrorInContent(content: Array<{ type: string; text?: string }>, mode: BizErrorMode = 'lingxing-meta'): UpstreamErrorInfo | null {
   if (!Array.isArray(content)) return null;
   for (const part of content) {
     if (!part || part.type !== 'text' || typeof part.text !== 'string') continue;
@@ -180,32 +191,43 @@ function detectBizErrorInContent(content: Array<{ type: string; text?: string }>
     if (parsed.success === false) {
       return buildUpstreamError(parsed);
     }
-    // ② 外层 code > 100 → 明确业务错误（领星 102/403/...）
-    if (typeof parsed.code === 'number' && parsed.code !== 1 && parsed.code !== 0 && parsed.code > 100) {
-      return buildUpstreamError(parsed);
-    }
 
-    // ====== 内层 data 检测（领星双层响应的真正业务状态藏这里）======
-    //
-    // 领星双层结构：
-    //   外层: {"success":true, "code":1, "msg":"操作成功", "data":{内层}}
-    //   内层成功: {"code":1, "msg":"成功", "list":[...]}  ← 数据直接塞内层，没有 nested data
-    //   内层失败: {"success":false, "code":0, "msg":"参数非法", "data":null}
-    //
-    // 之前条件⑤（msg非空 + inner.data=null/undefined）过度触发：
-    // 内层成功时也会有 msg="成功" 且 inner.data=undefined（因为数据直接塞 inner）→ 成功被误判为错误。
-    // 删掉条件⑤，领星失败一定有 success=false 或 code!==1，③④ 足够。
-    const inner = parsed.data;
-    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
-      // ③ 内层 success=false → 业务错误（最常见的"假成功"信号）
-      if (inner.success === false) {
-        return buildUpstreamError({ ...parsed, ...inner, code: inner.code ?? parsed.code });
+    if (mode === 'lingxing-meta') {
+      // ② 外层 code > 100 → 明确业务错误（领星 102/403/...）
+      if (typeof parsed.code === 'number' && parsed.code !== 1 && parsed.code !== 0 && parsed.code > 100) {
+        return buildUpstreamError(parsed);
       }
-      // ④ 内层 code !== 1 → 业务错误（领星成功码是 1，0 表示失败）
-      //    注意：只有 inner.code 确实存在（不是 undefined）时才检查，
-      //    扁平成功响应（内层就是 {code:1, list:[...]}）会被正确放行
-      if (typeof inner.code === 'number' && inner.code !== 1) {
-        return buildUpstreamError({ ...parsed, ...inner, code: inner.code });
+
+      // ====== 内层 data 检测（领星双层响应的真正业务状态藏这里）======
+      //
+      // 领星双层结构：
+      //   外层: {"success":true, "code":1, "msg":"操作成功", "data":{内层}}
+      //   内层成功: {"code":1, "msg":"成功", "list":[...]}  ← 数据直接塞内层，没有 nested data
+      //   内层失败: {"success":false, "code":0, "msg":"参数非法", "data":null}
+      //
+      // 之前条件⑤（msg非空 + inner.data=null/undefined）过度触发：
+      // 内层成功时也会有 msg="成功" 且 inner.data=undefined（因为数据直接塞 inner）→ 成功被误判为错误。
+      // 删掉条件⑤，领星失败一定有 success=false 或 code!==1，③④ 足够。
+      const inner = parsed.data;
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        // ③ 内层 success=false → 业务错误（最常见的"假成功"信号）
+        if (inner.success === false) {
+          return buildUpstreamError({ ...parsed, ...inner, code: inner.code ?? parsed.code });
+        }
+        // ④ 内层 code !== 1 → 业务错误（领星成功码是 1，0 表示失败）
+        //    注意：只有 inner.code 确实存在（不是 undefined）时才检查，
+        //    扁平成功响应（内层就是 {code:1, list:[...]}）会被正确放行
+        if (typeof inner.code === 'number' && inner.code !== 1) {
+          return buildUpstreamError({ ...parsed, ...inner, code: inner.code });
+        }
+      }
+    } else {
+      // flat-mcp：响应信封体（带 success/msg/message/data/result 等信封字段）且 code 不是常见成功码
+      const hasEnvelopeHint =
+        typeof parsed.code === 'number' &&
+        ('success' in parsed || 'msg' in parsed || 'message' in parsed || 'data' in parsed || 'result' in parsed);
+      if (hasEnvelopeHint && parsed.code !== 0 && parsed.code !== 1 && parsed.code !== 200) {
+        return buildUpstreamError(parsed);
       }
     }
 
@@ -216,7 +238,7 @@ function detectBizErrorInContent(content: Array<{ type: string; text?: string }>
     //    只看 status>=400 会把正常数据当成错误丢掉。加 error:true 前置条件后不会误判。
     const hasErrorFlag = parsed.error === true || parsed.data?.error === true;
     const highStatus = (typeof parsed.status === 'number' && parsed.status >= 400) ||
-                       (typeof parsed.data?.status === 'number' && parsed.data.status >= 400);
+                       (typeof parsed.data?.status === 'number' && parsed.data?.status >= 400);
     if (hasErrorFlag && highStatus) {
       return buildUpstreamError(parsed);
     }
@@ -256,6 +278,68 @@ function pickErrorMessage(merged: any): string | null {
   ];
   for (const c of candidates) {
     if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return null;
+}
+
+/** 把 JSON-RPC error 归一成 UpstreamErrorInfo（优先取 error.data.code，其次挖 message 里的嵌入 JSON 业务码） */
+function normalizeJsonRpcError(error: any): UpstreamErrorInfo {
+  const errData = error?.data as Record<string, unknown> | undefined;
+  let embedded: any = null;
+  if (typeof error?.message === 'string') embedded = extractEmbeddedJson(error.message);
+  const embCode = embedded && typeof embedded === 'object' ? (embedded.data?.code ?? embedded.code) : undefined;
+  return {
+    code: (errData?.code as number | string | undefined) ?? (embCode as number | string | undefined) ?? error?.code,
+    message: (error?.message ?? (errData?.message as string | undefined) ?? '上游返回错误') as string,
+    trace_id: pickTraceId(error),
+    raw: error,
+  };
+}
+
+/**
+ * 把「抛出来的异常」归一成 UpstreamErrorInfo：
+ *  - HTTP 非 2xx（UpstreamError 带 status/body）→ 解析 body 里的业务错误 JSON（如 422 + code=102）
+ *  - message 里带 `call failed, status: 422, response: {...}` 的异常 → 挖出嵌入 JSON
+ * 返回 null 表示不属于可归一的 HTTP/业务错误（超时、取消等继续按异常抛给上层）。
+ */
+function errorInfoFromThrown(e: any): UpstreamErrorInfo | null {
+  if (!e || e?.name === 'AbortError' || e?.name === 'TimeoutError') return null;
+  const texts: string[] = [];
+  if (e instanceof UpstreamError && typeof e.body === 'string') texts.push(e.body);
+  if (typeof e?.message === 'string') texts.push(e.message);
+  let parsed: any = null;
+  for (const t of texts) {
+    parsed = extractEmbeddedJson(t);
+    if (parsed && typeof parsed === 'object') break;
+  }
+  if (parsed && typeof parsed === 'object') {
+    // 领星双层错误（外层壳 + 内层真实错误码）优先取内层
+    const inner = parsed.data;
+    if (parsed.success === false) {
+      const info = buildUpstreamError(parsed);
+      return { ...info, code: info.code ?? e?.status };
+    }
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      if (inner.success === false || (typeof inner.code === 'number' && inner.code !== 1 && inner.code !== 0)) {
+        return buildUpstreamError({ ...parsed, ...inner, code: inner.code ?? parsed.code });
+      }
+    }
+    if (typeof parsed.code === 'number' && parsed.code !== 1 && parsed.code !== 0) {
+      return buildUpstreamError(parsed);
+    }
+    if (typeof parsed.code === 'number' || typeof parsed.msg === 'string' || typeof parsed.message === 'string') {
+      return { ...buildUpstreamError(parsed), code: parsed.code ?? e?.status };
+    }
+  }
+  if (e instanceof UpstreamError) {
+    return {
+      code: e.status,
+      message: String(e.message || e).slice(0, 500),
+      raw: { status: e.status, body: typeof e.body === 'string' ? e.body.slice(0, 1000) : undefined },
+    };
+  }
+  if (typeof e?.message === 'string' && /(call failed|upstream error|HTTP \d{3})/i.test(e.message)) {
+    return { message: e.message.slice(0, 500), raw: e.message.slice(0, 1000) };
   }
   return null;
 }
@@ -332,10 +416,21 @@ class LingxingMetaAdapter implements UpstreamAdapter {
     // help/search 是扁平（各自 inputSchema 简单），但 action 是嵌套的——
     // 因为 action 要转发到不定数量的业务工具，业务工具参数统一塞在 params 里。
     // 之前错误地改成扁平 { toolId, ...args }，导致 upstream 报 102 Schema 过期（参数结构不匹配）。
-    const resp = await client.callTool('action', { toolId, params: args }, 120000, opts?.signal);
-
-    // ===== 诊断日志：打印上游原始响应结构（开发/排查用，不影响逻辑） =====
+    let resp: any;
     try {
+      resp = await client.callTool('action', { toolId, params: args }, 120000, opts?.signal);
+    } catch (e: any) {
+      if (opts?.signal?.aborted) throw e;
+      const info = errorInfoFromThrown(e);
+      if (info) {
+        console.warn(`[adapter] lingxing action 抛出 HTTP/业务错误已归一: code=${String(info.code)} msg=${info.message.slice(0, 120)}`);
+        return { content: [], isError: true, upstreamError: info };
+      }
+      throw e;
+    }
+
+    // ===== 诊断日志：打印上游原始响应结构（仅 GW_DIAG=1 开启，不影响逻辑） =====
+    if (GW_DIAG) try {
       const result = resp?.result;
       const contentArr = result?.content;
       const parts: string[] = [];
@@ -385,18 +480,8 @@ class LingxingMetaAdapter implements UpstreamAdapter {
 
     if (resp?.error) {
       // 领星把业务错误码（如 102）包在 error.data.code 里，顶层 error.code 是 JSON-RPC 层的 -32000
-      // 优先取 data.code，让排查时直接看到上游原始码
-      const errData = resp.error.data as Record<string, unknown> | undefined;
-      return {
-        content: [],
-        isError: true,
-        upstreamError: {
-          code: (errData?.code as number | undefined) ?? resp.error.code,
-          message: resp.error.message ?? (errData?.message as string | undefined) ?? '上游返回错误',
-          trace_id: pickTraceId(resp.error),
-          raw: resp.error,
-        },
-      };
+      // 优先取 data.code（其次挖 message 里的嵌入业务码），让排查时直接看到上游原始码
+      return { content: [], isError: true, upstreamError: normalizeJsonRpcError(resp.error) };
     }
     if (!resp?.result?.content) {
       return { content: [], isError: true, upstreamError: { message: '上游无响应' } };
@@ -405,7 +490,7 @@ class LingxingMetaAdapter implements UpstreamAdapter {
     // 领星 upstream **从不返回 JSON-RPC error**——所有业务错误（102 Schema 过期、403 权限、空数据）
     // 都包在 result.content[].text 里，isError 永远是 false。
     // 这里必须额外解析 content text JSON，检测 code !== 1 或 success === false。
-    const bizErr = detectBizErrorInContent(resp.result.content);
+    const bizErr = detectBizErrorInContent(resp.result.content, 'lingxing-meta');
     if (bizErr) {
       return {
         content: resp.result.content,
@@ -444,24 +529,21 @@ export function detectEmptyShell(
   let effectiveRows = 0;
   try {
     const text = content.find((c) => c.type === 'text')?.text;
-    if (text) {
-      const parsed = JSON.parse(text);
-      // 递归找所有顶级数组，统计总行数
-      const countArrays = (o: unknown): void => {
-        if (Array.isArray(o)) {
-          // 只计有效元素（非 null/undefined/空对象）
-          const valid = o.filter((x) => x != null && !(typeof x === 'object' && Object.keys(x).length === 0));
-          if (valid.length > 0 && valid.length > effectiveRows) effectiveRows = valid.length;
-          for (const item of o) countArrays(item);
-        } else if (o && typeof o === 'object') {
-          for (const v of Object.values(o as Record<string, unknown>)) countArrays(v);
-        }
-      };
-      countArrays(parsed);
-    }
-
     if (!text) return { warn: null, isEmpty: false, effectiveRows };
+    // 单次解析复用（原来这里 JSON.parse 两次）
     const parsed = JSON.parse(text);
+    // 递归找所有顶级数组，统计总行数
+    const countArrays = (o: unknown): void => {
+      if (Array.isArray(o)) {
+        // 只计有效元素（非 null/undefined/空对象）
+        const valid = o.filter((x) => x != null && !(typeof x === 'object' && Object.keys(x).length === 0));
+        if (valid.length > 0 && valid.length > effectiveRows) effectiveRows = valid.length;
+        for (const item of o) countArrays(item);
+      } else if (o && typeof o === 'object') {
+        for (const v of Object.values(o as Record<string, unknown>)) countArrays(v);
+      }
+    };
+    countArrays(parsed);
     const candidates: unknown[] = [];
     if (parsed && typeof parsed === 'object') {
       if (Array.isArray(parsed)) { if (parsed.length > 0) candidates.push(parsed[0]); }
@@ -518,26 +600,24 @@ class FlatMcpAdapter implements UpstreamAdapter {
   ): Promise<McpCallResult> {
     const client = this.getOrCreateClient(config);
     await client.initialize();
-    const resp = await client.callTool(toolId, args, opts?.signal, opts?.callerName);
+    let resp: any;
+    try {
+      resp = await client.callTool(toolId, args, opts?.signal, opts?.callerName);
+    } catch (e: any) {
+      if (opts?.signal?.aborted) throw e;
+      const info = errorInfoFromThrown(e);
+      if (info) return { content: [], isError: true, upstreamError: info };
+      throw e;
+    }
     if (resp?.error) {
-      // 同样优先挖 error.data.code（部分扁平 MCP 上游也会把业务码包在 data 里）
-      const errData = resp.error.data as Record<string, unknown> | undefined;
-      return {
-        content: [],
-        isError: true,
-        upstreamError: {
-          code: (errData?.code as number | undefined) ?? resp.error.code,
-          message: resp.error.message ?? (errData?.message as string | undefined) ?? '上游返回错误',
-          trace_id: pickTraceId(resp.error),
-          raw: resp.error,
-        },
-      };
+      // 同样优先挖 error.data.code / message 内嵌业务码
+      return { content: [], isError: true, upstreamError: normalizeJsonRpcError(resp.error) };
     }
     if (!resp?.result?.content) {
       return { content: [], isError: true, upstreamError: { message: '上游无响应' } };
     }
     // 扁平 MCP 上游也可能把业务错误包在 content 里（和领星同样风格）
-    const bizErr = detectBizErrorInContent(resp.result.content);
+    const bizErr = detectBizErrorInContent(resp.result.content, 'flat-mcp');
     if (bizErr) {
       return { content: resp.result.content, isError: true, upstreamError: bizErr };
     }

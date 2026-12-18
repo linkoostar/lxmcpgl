@@ -18,6 +18,9 @@ import {
   getUserById,
   getUserByKeyHash,
   getUserToolIds,
+  getUserToolKeys,
+  parseUserToolKey,
+  resolveToolKeys,
   getUserShopIds,
   setUserTools,
   setUserShops,
@@ -208,6 +211,10 @@ apiRouter.get(
     const upstreamKey = getSetting('upstream_key');
     const toolCount = (db.prepare('SELECT COUNT(*) AS c FROM tools').get() as { c: number }).c;
     const typeCount = getToolCountByType();
+    const defaultToolIds = getSettingJSON<string[]>('default_tools', []);
+    const storedKeys = getSettingJSON<string[]>('default_tool_keys', []);
+    // 兼容旧库：只有 default_tools 裸 id 时按 tools 表实时解析出 (upstream, tool_id) key
+    const defaultToolKeys = storedKeys.length > 0 ? storedKeys : resolveToolKeys(defaultToolIds);
     res.json({
       version: config.version,
       upstream_url: getSetting('upstream_url'),
@@ -223,7 +230,8 @@ apiRouter.get(
       // 默认权限模板
       default_tools_all: getSetting('default_tools_all') === '1',
       default_shops_all: getSetting('default_shops_all') === '1',
-      default_tools: getSettingJSON<string[]>('default_tools', []),
+      default_tools: defaultToolIds,
+      default_tool_keys: defaultToolKeys,
       default_shops: getSettingJSON<string[]>('default_shops', []),
     });
   })
@@ -255,8 +263,16 @@ apiRouter.put(
     if (req.body?.default_shops_all !== undefined) {
       setSetting('default_shops_all', req.body.default_shops_all ? '1' : '0');
     }
-    if (Array.isArray(req.body?.default_tools)) {
-      setSettingJSON('default_tools', req.body.default_tools.map(String));
+    if (Array.isArray(req.body?.default_tool_keys)) {
+      const keys = req.body.default_tool_keys.map(String).filter((k: string) => k.includes('::'));
+      setSettingJSON('default_tool_keys', keys);
+      // 同步维护旧的裸 tool_id 列表（去重），兼容仍按 tool_ids 读取的调用方
+      const ids = [...new Set(keys.map((k: string) => parseUserToolKey(k)?.tool_id ?? k))];
+      setSettingJSON('default_tools', ids);
+    } else if (Array.isArray(req.body?.default_tools)) {
+      const ids = req.body.default_tools.map(String);
+      setSettingJSON('default_tools', ids);
+      setSettingJSON('default_tool_keys', resolveToolKeys(ids));
     }
     if (Array.isArray(req.body?.default_shops)) {
       setSettingJSON('default_shops', req.body.default_shops.map(String));
@@ -804,7 +820,7 @@ apiRouter.get(
         enabled: !!u.enabled,
         rate_limit: u.rate_limit,
         all_tools: !!u.all_tools,
-        tool_count: u.all_tools ? null : getUserToolIds(u.id).length,
+        tool_count: u.all_tools ? null : getUserToolKeys(u.id).length,
         all_shops: !!u.all_shops,
         shop_count: u.all_shops ? null : getUserShopIds(u.id).length,
         upstream: u.upstream ?? '',
@@ -848,33 +864,29 @@ apiRouter.post(
       .run(username, sha256(key), key.slice(0, 8), rateLimit, toolsAll, shopsAll, upstream, new Date().toISOString(), '');
 
     const newUserId = Number(info.lastInsertRowid);
-    // 非全量时设置白名单
+    // 非全量时设置白名单（优先 tool_keys = upstream::tool_id，兼容旧 tool_ids / 默认模板）
     if (!toolsAll) {
-      const toolIds = Array.isArray(req.body?.tool_ids)
-        ? req.body.tool_ids.map(String)
-        : getSettingJSON<string[]>('default_tools', []);
-      if (toolIds.length > 0) setUserTools(newUserId, toolIds);
+      let toolEntries: string[];
+      if (Array.isArray(req.body?.tool_keys)) {
+        toolEntries = req.body.tool_keys.map(String);
+      } else if (Array.isArray(req.body?.tool_ids)) {
+        toolEntries = req.body.tool_ids.map(String);
+      } else {
+        const templateKeys = getSettingJSON<string[]>('default_tool_keys', []);
+        toolEntries = templateKeys.length > 0 ? templateKeys : getSettingJSON<string[]>('default_tools', []);
+      }
+      if (toolEntries.length > 0) setUserTools(newUserId, toolEntries);
     }
     if (!shopsAll) {
-      let shopIds = Array.isArray(req.body?.shop_ids)
+      const shopIds = Array.isArray(req.body?.shop_ids)
         ? req.body.shop_ids.map(String)
         : getSettingJSON<string[]>('default_shops', []);
-      // 安全兜底：如果 shopIds 还是空（default_shops 模板也没配），
-      // 自动把 shops 表里已同步的所有店铺塞进去，避免运营账号一上来就全 deny
-      if (shopIds.length === 0) {
-        const allKnown = listShops().map((s) => s.sid);
-        if (allKnown.length > 0) {
-          shopIds = allKnown;
-          console.warn(
-            `[admin] 创建运营用户 ${username} 未指定店铺白名单，自动继承 shops 表 ${allKnown.length} 个店铺`
-          );
-        } else {
-          console.warn(
-            `[admin] 创建运营用户 ${username} 未指定店铺白名单，且 shops 表为空——请先跑 /api/shops/sync 再手动补充 user_shops`
-          );
-        }
+      // fail-closed：未显式配置店铺白名单 → 保持为空，不再自动继承 shops 表全部店铺
+      if (shopIds.length > 0) {
+        setUserShops(newUserId, shopIds);
+      } else {
+        console.warn(`[admin] 创建运营用户 ${username} 未指定店铺白名单且默认模板为空：保持空权限（fail-closed），请手动勾选店铺`);
       }
-      if (shopIds.length > 0) setUserShops(newUserId, shopIds);
     }
 
     res.json({ ok: true, id: newUserId, downstream_key: key });
@@ -901,6 +913,7 @@ apiRouter.get(
       rate_limit: u.rate_limit,
       all_tools: !!u.all_tools,
       tool_ids: getUserToolIds(u.id),
+      tool_keys: getUserToolKeys(u.id),
       all_shops: !!u.all_shops,
       shop_ids: getUserShopIds(u.id),
       upstream: u.upstream ?? '',
@@ -942,7 +955,10 @@ apiRouter.put(
         db.prepare('DELETE FROM user_shops WHERE user_id = ?').run(u.id);
       }
     }
-    if (Array.isArray(b.tool_ids)) {
+    if (Array.isArray(b.tool_keys)) {
+      setUserTools(u.id, b.tool_keys.map(String));
+    } else if (Array.isArray(b.tool_ids)) {
+      // 旧接口只传裸 tool_id：按 tools 表展开到实际所属 upstream
       setUserTools(u.id, b.tool_ids.map(String));
     }
     if (Array.isArray(b.shop_ids)) {

@@ -4,6 +4,8 @@
 
 **v1.7.0** — 店铺权限模型重做：调用校验改为「工具 schema 声明 + 请求携带」（防给全局工具塞 sid 绕过）、缺店铺参数返回真错误、session 身份每请求刷新 + 数量上限、`all_tools` 不再绕过 block_write、同步改先拉取后单事务写入、新增内置工具 `_tool_schema`、Chart.js 本地化、管理员 Key 恒定时间比较、Cookie Secure 条件化（`TRUST_PROXY`）。
 
+**v1.8.0 加固** — code=102 自愈边界修正（区分参数错误与 schema 过期，`gateway_hint` 字段级提示）、HTTP 非 2xx 业务错误归一 + session 失效自动重连、店铺响应裁剪补漏（先剥围栏再裁剪 + 多 ID 字段/对象/映射全覆盖）、工具白名单改为 `(upstream, tool_id)` 复合键、新建账号店铺默认 fail-closed、同步统一互斥锁、block_write 默认种子 1、诊断日志改为 `GW_DIAG=1` 开关。
+
 > **升级到 v1.7.0 注意**：店铺校验改为按工具自身 schema 判定 ——
 > ① 升级后执行一次 `UPDATE tools SET shop_scope='unreviewed' WHERE shop_scope='global_safe';` 重置历史例外值，之后只由管理员手工添加例外；
 > ② 检查各运营的工具白名单，移出无店铺参数的工具，不要开 all_tools；
@@ -35,16 +37,16 @@
 | 能力 | 说明 |
 |------|------|
 | **协议转换** | 领星元工具模式嵌套 `{toolId, params}` 自动处理；flat-mcp（西柚/SIF/NocoDB）直接透传；URL query 认证（如 SIF `?secret-key=`）、API Key header、自定义 headers 三种认证方式自动识别 |
-| **错误通道归一** | 领星双层响应（外层 `success:true code:1` 掩盖内层 `success:false code:0`）→ 挖到 MCP `isError:true`；西柚等 HTTP 风格 `status≥400 + error:true` → 同样归一，带 `upstream_code` / `trace_id` |
-| **只读裁剪** | write 工具对运营默认拦截（block_write=1），需管理员手动例外才能放行 |
-| **店铺隔离（仅领星）** | 由工具自身 schema 声明判定：递归扫描 input_schema（含嵌套/数组/联合类型）得出声明的店铺字段，请求必须在这些字段上携带店铺值，四种 ID（`sid / sids / store_id / profile_id / seller_id` 等）映射到 sid 后 every 校验，fail-closed 拒绝非白名单店铺调用 + 响应裁剪；无店铺参数的全局工具对受限运营默认拒绝，管理员可加例外清单（`shop_scope=global_safe`）；单店运营调 read 工具未传店铺时自动注入 schema 声明的字段 |
+| **错误通道归一** | 领星双层响应（外层 `success:true code:1` 掩盖内层 `success:false code:0`）→ 挖到 MCP `isError:true`；HTTP 非 2xx（如 422）响应体里的业务错误码/`trace_id` 同样解析归一；西柚等 HTTP 风格 `status≥400 + error:true` → 同样归一，带 `upstream_code` / `trace_id`；业务错误成功码按 adapter 区分（领星双层 `code=1`，flat-mcp 兼容 `0/1/200`，不因业务对象里的数字 `code` 字段误判）；仅错误响应进入 102 自愈，避免成功正文含 `"code":102` 被误重放 |
+| **只读裁剪** | write 工具对运营默认拦截（block_write=1，默认种子即开启），需管理员显式勾选该工具才放行；工具白名单按 `(upstream, tool_id)` 精确存储与校验，同名工具跨上游互不影响；受限运营的 `structuredContent` 不透传（防绕过裁剪） |
+| **店铺隔离（仅领星）** | 由工具自身 schema 声明判定：递归扫描 input_schema（含嵌套/数组/联合类型）得出声明的店铺字段，请求必须在这些字段上携带店铺值，四种 ID（`sid / sids / store_id / profile_id / seller_id` 等）映射到 sid 后 every 校验，fail-closed 拒绝非白名单店铺调用 + 响应裁剪（响应侧先剥 markdown 代码围栏再裁剪；`sid/seller_id/profile_id/store_id/account_id/sids/...` 等字段、单店详情对象、以店铺 ID 为 key 的 map 全覆盖；无法解析为 JSON 的受限用户文本记 warn 告警）；无店铺参数的全局工具对受限运营默认拒绝，管理员可加例外清单（`shop_scope=global_safe`）；单店运营调 read 工具未传店铺时自动注入 schema 声明的字段；新建运营账号未指定店铺白名单时保持空权限（fail-closed，不再自动继承全部店铺） |
 | **Token 优化** | schema 最小化（丢 description/title/pattern/additionalProperties/$defs，保留 type/enum/required/items 递归）+ description 截断 300 chars → tools/list 从 ~80K tokens 降到 ~69K tokens（-14%）；完整 schema 经内置工具 `_tool_schema` 按需获取（参数报错时自查，不占 tools/list 预算） |
 | **可观测性** | `upstream_code` 回填上游原始码、`trace_id` 贯通全链路、调用日志入库 + CSV 导出 + Credits 追溯 |
-| **MCP 标准能力** | session 模式：initialize 建立 `mcp-session-id`，GET `/mcp` 开 SSE 通知流，DELETE 关闭；工具定义变化向全部存活 session 推 `notifications/tools/list_changed`；`notifications/cancelled` 按 requestId abort 进行中的上游调用（AbortSignal 全链路透传，session/无状态双模式均可用）；session 身份每请求从 DB 刷新（后台改权限即时生效）+ 数量上限（全局 200 / 单身份 10，空闲 4h 清理，超限淘汰需重新 initialize）；`capabilities.tools.listChanged=true` 名副其实。不带 session 的请求走无状态路径，完全向后兼容 |
+| **MCP 标准能力** | session 模式：initialize 建立 `mcp-session-id`，GET `/mcp` 开 SSE 通知流，DELETE 关闭；工具定义变化向全部存活 session 推 `notifications/tools/list_changed`；`notifications/cancelled` 按 requestId abort 进行中的上游调用（AbortSignal 全链路透传，session/无状态双模式均可用）；上游 MCP session 失效（JSON-RPC session 错误或 HTTP 404/带 session 文案的异常）时 single-flight 自动重连并重试一次；session 身份每请求从 DB 刷新（后台改权限即时生效）+ 数量上限（全局 200 / 单身份 10，空闲 4h 清理，超限淘汰需重新 initialize）；`capabilities.tools.listChanged=true` 名副其实。不带 session 的请求走无状态路径，完全向后兼容 |
 | **安全** | 下游 Key 随机生成 + SHA-256 存储 + 每次请求查库；管理员通用 Key 恒定时间比较（sha256 + timingSafeEqual）；管理员 Key 设置页默认 masked 显示 + 👁 按需明文；管理后台 Cookie HTTPS 下自动带 Secure（`TRUST_PROXY`）；店铺校验 fail-closed 兜底；SQLite 用预编译语句 |
 | **Web 管理后台** | 上游配置 + 连通测试 + 工具同步启停；下游 Key 管理 + 店铺同步；工具列表筛选 + 批量启停 + 批量 write 分配；调用日志浏览 + CSV 导出 |
 | **费用分摊** | 月度对账看板：上游单价配置（Credits/按次/自建分三计费方式，防双重计费回退）、按北京时间自然月聚合的运营 × 上游对账表、金额柱图、一键导出财务 CSV（UTF-8 BOM + CRLF）；纯聚合查询，不动 MCP 链路 |
-| **定期同步** | `PERIODIC_SYNC_INTERVAL_MS` 驱动定时全量 sync + schema hash（canonicalize 后 SHA-256 前 16 位）对比；拉取与写入分离——全部拉完在单个 SQLite 事务里批量落库（请求读不到半同步状态），单工具失败保留旧 schema，领星 code=102 自动刷新 schema 重试 |
+| **定期同步 / 102 自愈** | `PERIODIC_SYNC_INTERVAL_MS` 驱动定时全量 sync + schema hash（canonicalize 后 SHA-256 前 16 位）对比；拉取与写入分离——全部拉完在单个 SQLite 事务里批量落库（请求读不到半同步状态），单工具失败保留旧 schema；全部同步入口（手动/定时/单上游/全上游）共用 single-flight 互斥锁，避免并发重复打上游；多上游同步后自动回填 `shop_scope_suggest`。**领星 code=102 自愈**：先按已同步 schema 本地校验定位——缺少必填直接判参数错误不刷新不重试；仅未知字段先刷新一次再按新 schema 判定（刷新后仍明确错误则不重试）；仅类型/枚举 warn 或本地通过时刷新 schema 并重试一次；刷新走 `upsertTool` 同步更新 `schema_hash`，schema 变更会把已审核的 `shop_scope` 退回 `unreviewed`；刷新/重试状态与字段级 `param_issues`/`missing_required` 等都放在错误信封的 `gateway_hint`，上游 `message`/`upstream_code`/`trace_id` 原样保留 |
 
 ## 多上游接入
 
@@ -92,10 +94,10 @@ mkdir -p data && docker compose up -d
 
 「运营用户」页可创建多个运营账号，每个账号独立 Bearer Key（数据库只存 SHA-256 哈希）、可单独停用 / 重置 / 删除、限速（次/分钟）。点「权限」可为每个账号配置：
 
-- **工具白名单**：全部工具（需注意：`admin123` 默认模板只填 read 类）或自定义勾选（支持搜索、全选、清空）；白名单外的工具在 `tools/list` 中不可见，调用也会被拒；白名单 id 口径统一为上游 `tool_id`
-- **店铺白名单**：全部店铺 或 自定义勾选（先在「系统设置」→「同步店铺」拉取领星店铺，从 `get_my_sids` + `ad_auth_shops` 双接口补全 `sid / seller_id / store_id / profile_id` 四值域）；调用时按**工具 schema 自己声明的店铺字段**校验——请求必须在这些字段上携带店铺值且全部落在白名单内（未授权店铺直接拒绝），工具没声明的店铺参数（如手塞 `sid`）不作为放行依据；单店运营调 read 工具未传店铺时自动注入 schema 声明的字段
+- **工具白名单**：全部工具（需注意：`admin123` 默认模板只填 read 类）或自定义勾选（支持搜索、全选、清空）；白名单外的工具在 `tools/list` 中不可见，调用也会被拒；白名单按 **`(upstream, tool_id)` 复合键**精确存储与校验（后台/接口用 `tool_keys: ["upstream::tool_id"]`，旧 `tool_ids` 裸 id 自动按 tools 表展开兼容；旧库首次启动自动迁移 `user_tools` 主键）；`tools/list` 与调用解析同口径——同名跨上游时只在「调用者可见集合」内判重名并加 `upstream__` 前缀；`_tool_search` 同样输出限定名、`total` 为真实命中数、上游范围为空时返回空结果（fail-closed）；`tools/list` 的 schema 最小化结果按原始 schema 缓存
+- **店铺白名单**：全部店铺 或 自定义勾选（先在「系统设置」→「同步店铺」拉取领星店铺，从 `get_my_sids` + `ad_auth_shops` 双接口补全 `sid / seller_id / store_id / profile_id` 四值域）；新建运营账号若未显式指定店铺且默认模板为空，**保持空白名单（fail-closed）**，需管理员手动勾选；调用时按**工具 schema 自己声明的店铺字段**校验——请求必须在这些字段上携带店铺值且全部落在白名单内（未授权店铺直接拒绝），工具没声明的店铺参数（如手塞 `sid`）不作为放行依据；单店运营调 read 工具未传店铺时自动注入 schema 声明的字段
 - **全局工具例外清单**：没有店铺参数的全局工具（供应商、采购价、汇率等）对受限运营默认**拒绝**；确需开放的由管理员在工具列表将该工具的店铺范围设为 `global_safe`
-- **写操作管控**：全局默认开启（`block_write=1`），运营不能调用任何 write 类工具。需开放某一个时，在工具权限里**手动勾选**即可放行（不影响其他 write 工具）；`all_tools=1` 只放宽读工具可见范围，**写操作必须显式勾选**。write 类型来自上游标记，缺失时按工具名动词归类（含驼峰切分），可在工具列表查看每行的类型标签
+- **写操作管控**：全局默认开启（`block_write=1`，新库种子即开启），运营不能调用任何 write 类工具。需开放某一个时，在工具权限里**手动勾选**该 `(upstream, tool_id)` 即可放行（不影响其他 write 工具）；`all_tools=1` 只放宽读工具可见范围，**写操作必须显式勾选**。write 类型来自上游标记，缺失时按工具名动词归类（含驼峰切分），可在工具列表查看每行的类型标签
 
 管理员通用 Key（系统设置页）拥有全部工具与店铺权限，不受白名单和写管控限制。**设置页默认 masked 显示，点击 👁 才显示明文**。
 
@@ -170,6 +172,7 @@ mkdir -p data && docker compose up -d
 | `LX_COOKIE_SUFFIX` | 端口号 | 管理后台 session cookie 后缀，同域名多实例**必须设不同值**（如 `prod1` / `gray`），否则互相踢下线 |
 | `TRUST_PROXY` | 空 | 反代 TLS 终止场景设 `1`（或代理 IP/子网逗号分隔列表）启用 trust proxy，HTTPS 请求下管理后台 Cookie 自动带 Secure；默认关闭，局域网 HTTP 直连部署不受影响 |
 | `PERIODIC_SYNC_INTERVAL_MS` | `0`（关闭） | 定期全量同步上游工具定义 + hash 对比；设为 `600000` 即每 10 分钟同步一次 |
+| `GW_DIAG` | 空（关闭） | 设为 `1` 时打印 `[gw-diag]` 上游原始响应结构诊断日志（含响应长度/SSE 头部/响应字段摘要）；默认关闭避免热路径额外解析与日志放大 |
 
 > 以上环境变量中，`LX_COOKIE_SUFFIX` / `PERIODIC_SYNC_INTERVAL_MS` / `TRUST_PROXY` 每次启动时读取（运行时可改）；其余几个仅首次启动写入数据库，之后以 Web 后台配置为准。
 
@@ -219,4 +222,5 @@ npm start
 - [x] **阶段 7.5（v1.7.0）**：店铺权限模型重做——调用校验改为「工具 schema 声明 + 请求携带」（递归扫描 input_schema 判定声明字段，防给全局工具塞 sid 绕过）、无店铺参数的全局工具对受限运营默认拒绝（例外清单 `global_safe`）、缺店铺参数返回真错误（`isError:true`，日志记拒绝）、session 身份每请求从 DB 刷新 + 数量上限（全局 200 / 单身份 10，空闲 4h）、`all_tools` 不再绕过 block_write + 白名单 id 口径统一（上游 tool_id）、同步改先拉取后单事务写入（请求读不到半同步状态）、内置工具 `_tool_schema`（agent 报参数错时自查完整入参说明）、Chart.js 本地化 + SRI、管理员 Key 恒定时间比较、Cookie Secure 条件化（`TRUST_PROXY`）、写动词表合并 + 驼峰漏判修复、stripMarkdownFence 不再重序列化（大整数精度）、嵌入式 JSON 提取仅限错误场景、店铺目录工具不再回退展示全部店铺
 - [ ] **阶段 8**：write 操作审批（评估后不做）、告警（轻量 Webhook，待做）
 - [x] **阶段 8.5（v1.8.0）**：运营费用分摊与月度对账看板——上游单价配置（防双重计费回退规则）、北京时间自然月聚合（运营 × 上游对账表 + 金额柱图）、财务 CSV 导出（UTF-8 BOM + CRLF + 总计行）、日志清理入口分摊影响提示；纯聚合层，不动 MCP 核心链路与表结构
+- [x] **阶段 8.6（v1.8.0 加固）**：code=102 自愈边界修正（缺必填短路、仅未知字段先刷新再判、warn/通过走刷新重试、仅错误响应触发、gateway_hint 字段级问题与刷新/重试状态）、HTTP 非 2xx 业务错误归一与 session 自动重连、店铺裁剪补漏（围栏先剥、多 ID 字段/对象/映射、非 JSON warn）、工具白名单 `(upstream, tool_id)` 复合键 + 旧库迁移 + UI `tool_keys`、新建账号店铺 fail-closed、tools/list 与调用重名解析同口径、`_tool_search` total/空前缀修正、flat-mcp 成功码按 adapter 区分、同步统一 single-flight 锁、多上游同步回填 shop_scope_suggest、102 刷新走 `upsertTool`、`block_write` 默认种子 1、`GW_DIAG` 诊断日志开关与 schema 缓存/减少重复解析
 - ~~响应数据语义标记~~（is_placeholder_row / _formulas / 本地 enum 校验等）— **已关闭**，不符合网关设计原则

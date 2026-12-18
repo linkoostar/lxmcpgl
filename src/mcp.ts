@@ -12,8 +12,11 @@ import {
   db,
   getSetting,
   getToolByExposedName,
-  getUserToolIds,
+  getToolById,
+  getUserToolKeys,
+  userToolKey,
   getUserShopIds,
+  SHOP_PARAM_KEYS,
   touchUser,
   insertCallLog,
   listUpstreams,
@@ -24,7 +27,7 @@ import {
   type UserRow,
 } from './db.js';
 import { getUpstreamClient, type UpstreamClient } from './upstream.js';
-import { refreshToolSchema } from './sync.js';
+import { refreshToolSchema, type RefreshSchemaResult } from './sync.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { config } from './config.js';
@@ -301,6 +304,22 @@ function minimizeSchema(schema: any): any {
   return out;
 }
 
+/** tools/list 的 schema 精简结果缓存：按原始 input_schema 字符串缓存，schema 变则 key 变自动失效 */
+const minimizedSchemaCache = new Map<string, any>();
+const MINIMIZED_SCHEMA_CACHE_LIMIT = 2000;
+function minimizedSchemaOf(raw: string | null): any {
+  const key = raw ?? '';
+  const hit = minimizedSchemaCache.get(key);
+  if (hit !== undefined) return hit;
+  const value = minimizeSchema(safeParseSchema(raw));
+  if (minimizedSchemaCache.size >= MINIMIZED_SCHEMA_CACHE_LIMIT) {
+    const oldest = minimizedSchemaCache.keys().next().value;
+    if (oldest !== undefined) minimizedSchemaCache.delete(oldest);
+  }
+  minimizedSchemaCache.set(key, value);
+  return value;
+}
+
 function errorResult(message: string, extra: Record<string, unknown> = {}) {
   // 统一错误信封：{ error: { code, type, message, upstream, tool, upstream_code, trace_id, field, expected, got } }
   const body: Record<string, unknown> = {
@@ -317,11 +336,13 @@ function errorResult(message: string, extra: Record<string, unknown> = {}) {
 
 interface ValidationIssue {
   field: string;
+  /** 问题类型：供错误信封 gateway_hint 结构化展示（不改变上游 message/code） */
+  kind: 'missing_required' | 'unknown_field' | 'enum' | 'type';
   expected: string;
   got: string;
   message: string;
-  /** 严重度：fatal=记 warn 级日志（本地 schema 下 100% 错）；warn=记 debug 级日志。
-   *  透传原则：两者都不拦截，参数对错最终由上游判定 */
+  /** 严重度：fatal=本地 schema 下明确违规；warn=可能受上游宽松策略/schema 未同步影响。
+   *  两者都只作为网关侧提示，不拦截请求，参数对错最终由上游判定 */
   severity: 'fatal' | 'warn';
 }
 
@@ -372,7 +393,7 @@ function validateArgs(schema: Record<string, unknown>, args: Record<string, unkn
 
   for (const f of required) {
     if (!(f in args) || args[f] === undefined) {
-      issues.push({ field: f, expected: '必填', got: 'undefined', message: `缺少必填参数 ${f}`, severity: 'fatal' });
+      issues.push({ field: f, kind: 'missing_required', expected: '必填', got: 'undefined', message: `缺少必填参数 ${f}`, severity: 'fatal' });
     }
   }
   for (const [k, v] of Object.entries(args)) {
@@ -384,7 +405,7 @@ function validateArgs(schema: Record<string, unknown>, args: Record<string, unkn
       // 只拦字段名看起来像业务参数的（排除网关注入的）
       if (!k.startsWith('_') && knownFields.size > 0) {
         issues.push({
-          field: k, expected: `schema 字段 [${Object.keys(props).slice(0, 8).join(', ')}]`,
+          field: k, kind: 'unknown_field', expected: `schema 字段 [${Object.keys(props).slice(0, 8).join(', ')}]`,
           got: '未知参数',
           message: `参数 ${k} 不在工具定义的字段列表里（可能是旧参数名，schema 已更新）`,
           severity: 'fatal',
@@ -401,6 +422,7 @@ function validateArgs(schema: Record<string, unknown>, args: Record<string, unkn
       if (!hit) {
         issues.push({
           field: k,
+          kind: 'enum',
           expected: `枚举 ${ps.enum.map((x: unknown) => JSON.stringify(x)).join('|')}`,
           got: `${jsonTypeName(v)} ${JSON.stringify(v)?.slice(0, 60)}`,
           message: `参数 ${k} 取值不在允许范围`,
@@ -418,6 +440,7 @@ function validateArgs(schema: Record<string, unknown>, args: Record<string, unkn
     if (!ok) {
       issues.push({
         field: k,
+        kind: 'type',
         expected: typeLabel(t),
         got: jsonTypeName(v),
         message: `参数 ${k} 类型应为 ${typeLabel(t)}，实际为 ${jsonTypeName(v)}`,
@@ -456,9 +479,9 @@ function checkRateLimit(userId: number, limitPerMin: number): boolean {
  * 避免对上游发起重复刷新请求风暴（上游限流会让刷新全部失败 → 原始 102 直接记失败）。
  * 不同工具的刷新互相独立、各自触发（每个工具的 schema 不同，无法共用）。
  */
-const schemaRefreshInflight = new Map<string, Promise<void>>();
+const schemaRefreshInflight = new Map<string, Promise<RefreshSchemaResult>>();
 
-function refreshToolSchemaOnce(client: UpstreamClient, toolId: string, upId: string): Promise<void> {
+function refreshToolSchemaOnce(client: UpstreamClient, toolId: string, upId: string): Promise<RefreshSchemaResult> {
   const key = `${upId}\u0000${toolId}`;
   const inflight = schemaRefreshInflight.get(key);
   if (inflight) return inflight;
@@ -469,6 +492,17 @@ function refreshToolSchemaOnce(client: UpstreamClient, toolId: string, upId: str
   return p;
 }
 
+interface StaleSchemaHandling {
+  /** 首次 102 时按已同步 schema 校验出的参数问题（本地校验通过时为空数组） */
+  localIssues: ValidationIssue[];
+  /** 校验依据的 schema 的 updated_at */
+  schemaUpdatedAt: string | null;
+  refreshed: boolean;
+  refreshError?: string;
+  retried: boolean;
+  retryError?: string;
+}
+
 const SCHEMA_STALE_RE = /工具参数定义已更新|"code"\s*:\s*102/;
 
 // ---------- 店铺结果过滤 ----------
@@ -476,10 +510,8 @@ const SCHEMA_STALE_RE = /工具参数定义已更新|"code"\s*:\s*102/;
 // 递归识别数组中每个元素的店铺标识字段（sid / shop_id / profile_id / seller_id / id + country_code 等），
 // 把不在 allowedShops 里的条目过滤掉。返回一个新的 JSON 字符串；解析失败就原样返回。
 
-const SHOP_ID_KEYS = new Set([
-  'sid', 'shop_id', 'shop_ids', 'store_id', 'store_ids',
-  'shop_sids',
-]);
+// 与参数侧 SHOP_PARAM_KEYS 共用一份字段集合（再补响应里额外的 shop_sids），避免只认少数 key 漏裁
+const SHOP_ID_KEYS = new Set<string>([...SHOP_PARAM_KEYS, 'shop_sids']);
 
 /** 从一个对象里抽取店铺标识（只认明确的店铺字段，避免把商品/活动自身的 id 误判成店铺） */
 function extractShopIdsFromObj(obj: Record<string, unknown>): string[] {
@@ -559,15 +591,35 @@ interface ShopFilterStat {
   removed: number;
   /** 保留下来的、明确命中白名单店铺标识的行数 */
   kept: number;
+  /** 无法解析为 JSON 的文本段数（受限用户出现时记 warn，避免静默放行） */
+  unparsed: number;
+}
+
+/** 内部标记：当前对象属于未授权店铺，父容器应剔除该条目 */
+const SHOP_ROW_DROPPED = Symbol('shop-row-dropped');
+
+/** 把抽到的店铺引用（可能是 sid / store_id / seller_id / profile_id）解析为白名单命中的 sid */
+function resolveAllowedShopRefs(ids: string[], allowedShops: Set<string>, idMap: Map<string, Set<string>>): string[] {
+  const resolved: string[] = [];
+  for (const raw of ids) {
+    if (allowedShops.has(raw)) {
+      resolved.push(raw); // 已经是 sid，直接命中
+    } else if (idMap.has(raw)) {
+      // marketplace/seller/store/profile id → 查 shops 表映射的 sid 集合，桥接结果必须再和 allowedShops 比对
+      for (const sid of idMap.get(raw)!) {
+        if (allowedShops.has(sid)) resolved.push(sid);
+      }
+    }
+  }
+  return resolved;
 }
 
 /**
- * 店铺白名单裁剪：只删除「明确属于其他店铺」的行。
- * - 行内带 sid / shop_id / store_id 等店铺标识且全部不在白名单 → 删除并计数
- * - 行内没有任何店铺标识（汇总行、或无店铺维度的数据）→ 保留，不做猜测
- *
- * 关键：上游返回的 store_id 可能是 marketplace 格式（A1XYW53UGM63O3），
- * 而 shops 表存的是领星 sid（1911/1875）。必须通过 sellerToSids 映射桥接。
+ * 店铺白名单裁剪：只删除「明确属于其他店铺」的节点。
+ * - 数组元素 / 任意对象节点只要带店铺标识（sid / store_id / seller_id / profile_id / account_id / sids ...）
+ *   且全部不在白名单 → 整条剔除并计数（覆盖单店详情对象、数组行、嵌套对象）
+ * - 以店铺 ID 为 key 的 map（{"1911": {...}}）：key 命中已知店铺标识时按白名单保留/剔除
+ * - 没有任何店铺标识的节点（汇总行、无店铺维度的数据）→ 保留，不做猜测
  */
 function filterShopListInNode(
   node: unknown,
@@ -578,42 +630,33 @@ function filterShopListInNode(
   if (Array.isArray(node)) {
     const out: unknown[] = [];
     for (const item of node) {
-      if (item && typeof item === 'object' && !Array.isArray(item)) {
-        const ids = extractShopIdsFromObj(item as Record<string, unknown>);
-        // 比对前先做映射：抽到的 ids 可能是 marketplace/seller 格式，
-        // 需通过 idMap 桥接到 sid 再和 allowedShops 比对
-        const resolvedIds: string[] = [];
-        for (const raw of ids) {
-          if (allowedShops.has(raw)) {
-            resolvedIds.push(raw); // 已经是 sid，直接命中
-          } else if (idMap.has(raw)) {
-            // marketplace/seller_id → 查 shops 表映射的 sid 集合
-            // 关键：桥接出来的 sid **必须再和 allowedShops 比对**，只留白名单内的
-            const mappedSids = idMap.get(raw)!;
-            for (const sid of mappedSids) {
-              if (allowedShops.has(sid)) resolvedIds.push(sid);
-            }
-          }
-          // 都不是 → 忽略（可能是 profile_id 这种其他平台 id，不做猜测）
-        }
-        if (ids.length > 0) {
-          if (resolvedIds.length === 0) {
-            // 抽到了店铺标识，但映射后一个都不在白名单 → 明确未授权 → 剔除
-            stat.removed += 1;
-            continue;
-          }
-          // 命中白名单的行（保留并计数，用于判断裁剪后是否还剩授权店铺的行）
-          stat.kept += 1;
-        }
-      }
-      out.push(filterShopListInNode(item, allowedShops, stat, idMap));
+      const r = filterShopListInNode(item, allowedShops, stat, idMap);
+      if (r !== SHOP_ROW_DROPPED) out.push(r);
     }
     return out;
   }
   if (node && typeof node === 'object') {
+    const obj = node as Record<string, unknown>;
+    const ids = extractShopIdsFromObj(obj);
+    if (ids.length > 0) {
+      if (resolveAllowedShopRefs(ids, allowedShops, idMap).length === 0) {
+        stat.removed += 1;
+        return SHOP_ROW_DROPPED;
+      }
+      stat.kept += 1;
+    }
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      out[k] = filterShopListInNode(v, allowedShops, stat, idMap);
+    for (const [k, v] of Object.entries(obj)) {
+      // 以店铺 ID 为 key 的 map：key 是已知店铺标识时按白名单过滤
+      if (idMap.has(k)) {
+        if (resolveAllowedShopRefs([k], allowedShops, idMap).length === 0) {
+          stat.removed += 1;
+          continue;
+        }
+        stat.kept += 1;
+      }
+      const r = filterShopListInNode(v, allowedShops, stat, idMap);
+      if (r !== SHOP_ROW_DROPPED) out[k] = r;
     }
     return out;
   }
@@ -636,45 +679,15 @@ function filterContentByShops(
       const before = stat.removed;
       const filtered = filterShopListInNode(parsed, allowedShops, stat, idMap);
       if (stat.removed > before) {
-        return { ...part, text: JSON.stringify(filtered) };
+        return { ...part, text: JSON.stringify(filtered === SHOP_ROW_DROPPED ? null : filtered) };
       }
       // 这块没裁掉任何行 → 原样返回，避免 parse→stringify 丢精度
       return part;
     } catch {
-      return part; // 非 JSON 文本原样返回
+      stat.unparsed += 1;
+      return part; // 非 JSON 文本原样返回（调用方对受限用户记 warn）
     }
   });
-}
-
-function respText(resp: any): string {
-  const content = resp?.result?.content;
-  if (Array.isArray(content)) {
-    return content.map((c: any) => (typeof c?.text === 'string' ? c.text : '')).join('\n');
-  }
-  return '';
-}
-
-async function callUpstreamTool(
-  client: ReturnType<typeof getUpstreamClient>,
-  toolId: string,
-  args: Record<string, unknown>
-): Promise<any> {
-  let resp: any;
-  try {
-    resp = await client.callTool('action', { toolId, params: args });
-  } catch (e: any) {
-    if (SCHEMA_STALE_RE.test(String(e?.message || e))) {
-      await refreshToolSchema(client, toolId);
-      return await client.callTool('action', { toolId, params: args });
-    }
-    throw e;
-  }
-  // 上游可能把业务错误（code 102 Schema 过期）包在成功响应的 text 里，需检查内容后重试
-  if (SCHEMA_STALE_RE.test(respText(resp))) {
-    await refreshToolSchema(client, toolId);
-    resp = await client.callTool('action', { toolId, params: args });
-  }
-  return resp;
 }
 
 // ---------- 上游响应清理（内网地址） ----------
@@ -713,6 +726,8 @@ function stripInternalUrlsInContent(content: unknown, stat: { removed: number })
   if (!Array.isArray(content)) return content;
   return content.map((part: any) => {
     if (!part || typeof part !== 'object' || typeof part.text !== 'string') return part;
+    // 快路径：文本里没有 http 链接就不必 JSON.parse 整包
+    if (!part.text.includes('http')) return part;
     try {
       const parsed = JSON.parse(part.text);
       const before = stat.removed;
@@ -869,8 +884,8 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
         .all(...scope.ids) as any[];
 
       if (!identity.all_tools) {
-        const allowed = new Set(getUserToolIds(identity.id));
-        rows = all.filter((r) => allowed.has(r.tool_id));
+        const allowed = new Set(getUserToolKeys(identity.id));
+        rows = all.filter((r) => allowed.has(userToolKey(r.upstream, r.tool_id)));
       } else {
         rows = all;
       }
@@ -914,7 +929,7 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
         return {
           name: exposedNameOf(r),
           description: truncated,
-          inputSchema: minimizeSchema(safeParseSchema(r.input_schema)),
+          inputSchema: minimizedSchemaOf(r.input_schema),
           // MCP 标准 annotations：直接暴露网关已有的 tool_type 判定（sync 时定，block_write 拦截同源），
           // 客户端可自动识别只读边界，不依赖自定义黑名单。
           // 例外（网关自造标注网关负责准确）：NocoDB callTool 是任意工具透传入口（可派发写操作）、
@@ -1004,18 +1019,35 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
       if (!kw) return errorResult('请提供 keyword 参数');
       const activeUpIds2 = upstreams.map((u) => u.id);
       const scope2 = identity.kind === 'admin' ? { all: true, ids: [...activeUpIds2] } : resolveUserUpstreams(identity.upstream, activeUpIds2);
-      const toolUpstream = scope2.ids.length > 0 ? scope2.ids : activeUpIds2;
+      const logSearchEmpty = () =>
+        insertCallLog({
+          caller: logCtx.caller, user_id: logCtx.userId, tool_name: name, tool_id: name, tool_type: 'gateway', upstream: '', shop_refs: null,
+          success: true, is_error: false, duration_ms: Date.now() - logCtx.started, error: null, cost_credits: null, effective_rows: 0,
+          is_admin: identity.kind === 'admin', is_empty_shell: true, gateway_points: 0,
+        });
+      // fail-closed：用户 upstream 范围为空 → 与 tools/list 一致返回空结果，不再回退到全部 active 上游
+      if (scope2.ids.length === 0) {
+        logSearchEmpty();
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ keyword: kw, total: 0, results: [] }) }] };
+      }
+      const toolUpstream = scope2.ids;
       const ph = toolUpstream.map(() => '?').join(',');
       let allTools = db.prepare(`SELECT upstream, tool_id, exposed_name, description FROM tools WHERE enabled = 1 AND upstream IN (${ph})`).all(...toolUpstream) as any[];
       if (identity.kind === 'user' && !identity.all_tools) {
-        const allowed = new Set(getUserToolIds(identity.id));
-        // 白名单口径 = tool_id（与 tools/list、调用校验、block_write 例外一致）
-        allTools = allTools.filter((r) => allowed.has(r.tool_id));
+        const allowed = new Set(getUserToolKeys(identity.id));
+        allTools = allTools.filter((r) => allowed.has(userToolKey(r.upstream, r.tool_id)));
       }
+      // 暴露名与 tools/list 同口径：可见集合内同名跨上游 → `upstream__name`
+      const nameCounts = new Map<string, number>();
+      for (const r of allTools) nameCounts.set(r.exposed_name, (nameCounts.get(r.exposed_name) ?? 0) + 1);
+      const publicNameOf = (r: any) => ((nameCounts.get(r.exposed_name) ?? 0) > 1 ? `${r.upstream}__${r.exposed_name}` : r.exposed_name);
+      const kwLower = kw.toLowerCase();
       const hay = (r: any) => `${r.exposed_name} ${r.description ?? ''}`.toLowerCase();
-      const matched = allTools.filter((r) => hay(r).includes(kw.toLowerCase()) && (!upstreamFilter || r.upstream === upstreamFilter)).slice(0, limit);
+      // total 返回真实命中数，results 才按 limit 截断
+      const allMatched = allTools.filter((r) => hay(r).includes(kwLower) && (!upstreamFilter || r.upstream === upstreamFilter));
+      const matched = allMatched.slice(0, limit);
       const upNames = new Map(upstreams.map((u) => [u.id, u.name]));
-      const result = { keyword: kw, total: matched.length, results: matched.map((r) => ({ name: r.exposed_name, upstream: upNames.get(r.upstream) ?? r.upstream, desc: (r.description ?? '').slice(0, 100) })) };
+      const result = { keyword: kw, total: allMatched.length, results: matched.map((r) => ({ name: publicNameOf(r), upstream: upNames.get(r.upstream) ?? r.upstream, desc: (r.description ?? '').slice(0, 100) })) };
       insertCallLog({ caller: logCtx.caller, user_id: logCtx.userId, tool_name: name, tool_id: name, tool_type: 'gateway', upstream: '', shop_refs: null, success: true, is_error: false, duration_ms: Date.now() - logCtx.started, error: null, cost_credits: null, effective_rows: matched.length, is_admin: identity.kind === 'admin', is_empty_shell: true, gateway_points: 0 });
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
     }
@@ -1050,10 +1082,10 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
         identity.kind === 'admin'
           ? { all: true, ids: [...activeUpIds2] }
           : resolveUserUpstreams(identity.upstream, activeUpIds2);
-      const row = scope2.ids.length > 0 ? getToolByExposedName(toolName, scope2.ids) : undefined;
       const allowed =
-        identity.kind === 'user' && !identity.all_tools ? new Set(getUserToolIds(identity.id)) : null;
-      const visible = !!row && (!allowed || allowed.has(row.tool_id));
+        identity.kind === 'user' && !identity.all_tools ? new Set(getUserToolKeys(identity.id)) : null;
+      const row = scope2.ids.length > 0 ? getToolByExposedName(toolName, scope2.ids, allowed) : undefined;
+      const visible = !!row;
       if (!visible) {
         // 「不存在」与「无权限」返回完全一致的响应，不泄露工具是否存在
         logSchema(false, '工具不存在');
@@ -1087,17 +1119,18 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
       touchUser(identity.id);
     }
 
-    // 只在调用者可见的 upstream 范围内按暴露名解析工具（防止跨上游越权）
-    const tool = getToolByExposedName(name, scope.ids);
+    // 只在调用者可见范围内按暴露名解析工具（上游范围 + (upstream, tool_id) 白名单，与 tools/list 同口径）
+    const allowedToolKeys = identity.kind === 'user' && !identity.all_tools ? new Set(getUserToolKeys(identity.id)) : null;
+    const tool = getToolByExposedName(name, scope.ids, allowedToolKeys);
     if (!tool || !tool.enabled) { logOutcome(false, true, '工具不存在或未启用'); return errorResult(`工具不存在或未启用: ${name}`, { type: 'tool_not_found', tool: name }); }
     logCtx.toolId = tool.tool_id;
     logCtx.toolType = tool.tool_type;
     logCtx.upstream = tool.upstream ?? ''; // 后续所有 logOutcome 都写正确的 upstream
 
-    // 用户工具白名单
+    // 用户工具白名单（按 (upstream, tool_id) 精确校验）
     if (identity.kind === 'user' && !identity.all_tools) {
-      const allowed = getUserToolIds(identity.id);
-      if (!allowed.includes(tool.tool_id)) {
+      const allowed = new Set(getUserToolKeys(identity.id));
+      if (!allowed.has(userToolKey(tool.upstream ?? '', tool.tool_id))) {
         logOutcome(false, true, '无权使用该工具');
         return errorResult(`无权使用该工具: ${name}`, { type: 'permission_denied', upstream: tool.upstream, tool: name });
       }
@@ -1108,8 +1141,8 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
     // （白名单口径 = tool_id，与 tools/list、_tool_search、调用校验一致）。
     // all_tools=1 只是「不限制读工具可见范围」，不代表可以写：写操作必须显式勾选。
     if (identity.kind === 'user' && tool.tool_type === 'write' && getSetting('block_write') === '1') {
-      const allowedTools = getUserToolIds(identity.id);
-      if (!allowedTools.includes(tool.tool_id)) {
+      const allowedTools = new Set(getUserToolKeys(identity.id));
+      if (!allowedTools.has(userToolKey(tool.upstream ?? '', tool.tool_id))) {
         logOutcome(false, true, 'block_write 禁止写操作');
         return errorResult(`该工具为写操作，已被网关禁用: ${name}（如需开放请在运营用户权限里手动勾选，或关闭全局禁止写操作）`, { type: 'permission_denied', upstream: tool.upstream, tool: name });
       }
@@ -1297,28 +1330,91 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
       const adapter = getAdapter(upConfig);
       let callResult = await adapter.callTool(upConfig, tool.tool_id, args, { signal: callCtrl.signal, callerName: caller });
 
-      // ===== code=102 自动刷新 Schema + 重试一次 =====
-      // 领星上游工具定义更新后旧 schema 会过期，返回 code=102（业务错误，包在 content 里）。
-      // adapter 层的 detectBizErrorInContent 已经把它转成 upstreamError.code=102。
-      // 这里检测到 102 就调用 refreshToolSchema 拉新 schema，再调一次。
+      // ===== code=102 处理（先本地校验定位，再决定是否按 schema 过期刷新重试）=====
+      // 实测领星 code=102 并不只代表 schema 过期：缺必填 / 多未知字段 / 类型错 / 枚举非法
+      // 都会返回 102 + 同一句「工具参数定义已更新」。
+      // 判定策略（请求已原样发上游，这里只决定网关是否刷新/重试）：
+      //  1) 本地校验命中「缺少必填」→ 明确参数错误：不刷新、不重试
+      //  2) 仅「未知字段」（可能是本地 schema 过期，上游新增可选字段）→ 先刷新一次再按新 schema 判定；
+      //     刷新后仍命中 fatal（未知字段/缺必填）→ 参数错误不重试；否则重试一次
+      //  3) 本地仅 warn 级问题（类型/枚举）或无问题 → 按 schema 过期处理：刷新（校验成败）→ 重读 schema 重试一次
+      // 注意：只在错误响应（isError / upstreamError）时进入，避免成功响应正文里出现 `"code":102` 误触发重放（写工具重复执行风险）。
+      // 无论哪种情况，上游 message / upstream_code / trace_id 原样保留，只新增 gateway_hint。
+      let staleHandling: StaleSchemaHandling | null = null;
+      const isErrResp = !!(callResult.isError || callResult.upstreamError);
       const bizCode = callResult.upstreamError?.code;
-      const bizMsg = String(callResult.upstreamError?.message ?? callResult.content?.[0]?.text ?? '');
-      if (bizCode === 102 || SCHEMA_STALE_RE.test(bizMsg)) {
-        console.log(`[mcp] ${caller} ${name} 触发 schema 刷新（code=${bizCode}）`);
-        try {
-          await refreshToolSchemaOnce(getUpstreamClient(upConfig.url, upConfig.api_key ?? ''), tool.tool_id, upId);
-          // schema 刷新可能改变 tools_hash → 按标准推送 list_changed
-          checkAndNotifyToolsChanged();
-          callResult = await adapter.callTool(upConfig, tool.tool_id, args, { signal: callCtrl.signal, callerName: caller });
-          console.log(`[mcp] ${caller} ${name} 刷新 schema 后重试完成`);
-        } catch (refreshErr: any) {
-          if (callCtrl.signal.aborted) throw refreshErr; // 取消不是刷新异常，交给外层 cancelled 分支
-          console.warn(`[mcp] ${caller} ${name} schema 刷新异常: ${String(refreshErr?.message ?? refreshErr).slice(0, 200)}`);
+      const bizMsg = isErrResp ? String(callResult.upstreamError?.message ?? callResult.content?.[0]?.text ?? '') : '';
+      if (isErrResp && (Number(bizCode) === 102 || SCHEMA_STALE_RE.test(bizMsg))) {
+        const initialIssues = validateArgs(safeParseSchema(tool.input_schema), args);
+        const missingInitial = initialIssues.filter((i) => i.kind === 'missing_required');
+        if (missingInitial.length > 0) {
+          staleHandling = {
+            localIssues: initialIssues,
+            schemaUpdatedAt: tool.updated_at ?? null,
+            refreshed: false,
+            retried: false,
+          };
+          console.log(
+            `[mcp] ${caller} ${name} code=102 本地校验命中缺少必填参数（${missingInitial.map((i) => i.field).join(', ')}）→ 判定参数错误，不刷新/不重试`
+          );
+        } else {
+          let refresh: RefreshSchemaResult;
+          try {
+            refresh = await refreshToolSchemaOnce(getUpstreamClient(upConfig.url, upConfig.api_key ?? ''), tool.tool_id, upId);
+          } catch (e: any) {
+            refresh = { ok: false, reason: String(e?.message || e).slice(0, 150) };
+          }
+          if (!refresh.ok) {
+            staleHandling = {
+              localIssues: initialIssues,
+              schemaUpdatedAt: tool.updated_at ?? null,
+              refreshed: false,
+              refreshError: refresh.reason ?? '未知原因',
+              retried: false,
+            };
+            console.warn(`[mcp] ${caller} ${name} 刷新 schema 失败，不重试原调用: ${refresh.reason ?? '未知原因'}`);
+          } else {
+            // schema 刷新可能改变 tools_hash → 按标准推送 list_changed
+            checkAndNotifyToolsChanged();
+            const fresh = getToolById(tool.tool_id, upId);
+            const freshSchema = fresh ? safeParseSchema(fresh.input_schema) : safeParseSchema(tool.input_schema);
+            const freshUpdatedAt = fresh?.updated_at ?? new Date().toISOString();
+            const postIssues = validateArgs(freshSchema, args);
+            const postFatal = postIssues.filter((i) => i.severity === 'fatal');
+            if (postFatal.length > 0) {
+              // 刷新后的最新 schema 仍判定为明确参数错误（缺必填/未知字段）→ 不重试同参
+              staleHandling = {
+                localIssues: postIssues,
+                schemaUpdatedAt: freshUpdatedAt,
+                refreshed: true,
+                retried: false,
+              };
+              console.log(
+                `[mcp] ${caller} ${name} 刷新 schema 后本地校验仍命中明确参数问题（${postFatal
+                  .map((i) => `${i.kind}:${i.field}`)
+                  .join(', ')}）→ 判定参数错误，不重试`
+              );
+            } else {
+              staleHandling = {
+                localIssues: [],
+                schemaUpdatedAt: freshUpdatedAt,
+                refreshed: true,
+                retried: false,
+              };
+              try {
+                callResult = await adapter.callTool(upConfig, tool.tool_id, args, { signal: callCtrl.signal, callerName: caller });
+                staleHandling.retried = true;
+                console.log(`[mcp] ${caller} ${name} 刷新 schema 后重试完成`);
+              } catch (retryErr: any) {
+                if (callCtrl.signal.aborted) throw retryErr; // 取消交给外层 cancelled 分支
+                staleHandling.retried = true;
+                staleHandling.retryError = String(retryErr?.message || retryErr).slice(0, 200);
+                console.warn(`[mcp] ${caller} ${name} 刷新 schema 后重试异常: ${staleHandling.retryError}`);
+              }
+            }
+          }
         }
       }
-
-      // 注：code=102 的本地缺参补注不在这里插 content —— 下方统一错误信封会重建 content，
-      // 插进来会被丢弃。补注作为 gateway_hint 挂在错误信封里（见"统一错误信封"块）。
 
       const duration = Date.now() - logCtx.started;
 
@@ -1400,28 +1496,71 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
           `[mcp] ${caller} ${name} 上游错误 (${duration}ms) code=${String(rawCode)} trace=${String(traceId)}: ${msg.slice(0, 200)}`
         );
         logOutcome(false, true, `[${upId}] code=${String(rawCode)} ${msg}`.slice(0, 400), cost);
-        // code=102 时挂 gateway_hint：只报「缺 required 参数」这一类 100% 可信的信息。
-        // 不报类型错/未知字段名 —— 领星同名参数在不同工具里类型常不一致，本地 schema 也可能未 sync，
-        // 报出去反而误导 Agent（补注是参考信息，不是拦截判断）。
+        // code=102 的 gateway_hint：
+        // - 上游 message / upstream_code / trace_id 原样保留，本块只补充网关侧依据已同步 schema 的校验信息
+        // - 本地已命中参数问题 → 明确指出字段/期望/实际；本地通过但刷新失败或重试仍 102 → 说明已做的动作
         let gatewayHint: Record<string, unknown> | undefined;
-        if (Number(rawCode) === 102) {
-          const localIssues = validateArgs(safeParseSchema(tool.input_schema), args);
-          const missingReq = localIssues.filter((i) => i.message.startsWith('缺少必填参数'));
-          if (missingReq.length > 0) {
-            const missingFields = missingReq.map((i) => i.field);
-            gatewayHint = {
-              missing_required: missingFields,
-              local_schema_updated_at: tool.updated_at ?? null,
-              note: '按本地 schema 看缺少上述必填参数；若这些参数其实不该传，说明上游 schema 可能已更新，等管理员同步后重试。',
-            };
-            console.log(`[mcp] ${caller} ${name} code=102 gateway_hint: ${missingFields.join(', ')}`);
+        const stillSchema102 = Number(rawCode) === 102 || SCHEMA_STALE_RE.test(msg);
+        if (staleHandling && stillSchema102) {
+          let issues = staleHandling.localIssues;
+          let schemaUpdatedAt = staleHandling.schemaUpdatedAt;
+          if (staleHandling.refreshed && staleHandling.retried && !staleHandling.retryError) {
+            // 刷新成功但重试仍 102：按刷新后的最新 schema 重新校验，给 Agent 最新的参数差异
+            const fresh = getToolById(tool.tool_id, upId);
+            const freshSchema = fresh ? safeParseSchema(fresh.input_schema) : safeParseSchema(tool.input_schema);
+            const postIssues = validateArgs(freshSchema, args);
+            if (postIssues.length > 0) issues = postIssues;
+            schemaUpdatedAt = fresh?.updated_at ?? schemaUpdatedAt;
           }
+          const paramIssues = issues.map((i) => ({
+            field: i.field,
+            kind: i.kind,
+            expected: i.expected,
+            got: i.got,
+            message: i.message,
+          }));
+          const missingFields = issues.filter((i) => i.kind === 'missing_required').map((i) => i.field);
+          const hint: Record<string, unknown> = {};
+          if (paramIssues.length > 0) {
+            hint.param_issues = paramIssues;
+            if (missingFields.length > 0) hint.missing_required = missingFields;
+          }
+          hint.local_schema_updated_at = schemaUpdatedAt;
+          if (staleHandling.refreshed) hint.schema_refreshed = true;
+          if (staleHandling.refreshError) hint.schema_refresh_error = staleHandling.refreshError;
+          if (staleHandling.retried) hint.retried_after_refresh = true;
+          if (staleHandling.retryError) hint.retry_error = staleHandling.retryError;
+          if (paramIssues.length > 0) {
+            if (staleHandling.refreshError) {
+              hint.note = `按网关已同步的 schema 校验发现上述参数问题；尝试刷新上游 schema 失败（${staleHandling.refreshError}），未重试原调用。请先按上述提示核对参数，或稍后重试（可用 _tool_schema 查看完整定义）。`;
+            } else if (staleHandling.refreshed && staleHandling.retried) {
+              hint.note =
+                '已刷新 schema 并重试 1 次仍返回 102；按刷新后的已同步 schema 校验，上述参数仍不符合定义，请按参数定义修正后重新调用（可用 _tool_schema 查看完整定义）。';
+            } else if (staleHandling.refreshed) {
+              hint.note =
+                '已刷新上游 schema；按刷新后的最新 schema 校验，上述参数仍不符合定义，未重试原参数。请修正参数后重新调用（可用 _tool_schema 查看完整定义）。';
+            } else {
+              hint.note =
+                '按网关已同步的工具 schema 校验，上述参数不符合定义；上游对参数校验失败统一返回 102，请修正参数后重新调用（可用 _tool_schema 查看完整定义）。';
+            }
+          } else if (staleHandling.retryError) {
+            hint.note = `本地校验未发现参数问题，已刷新 schema，但重试调用异常（${staleHandling.retryError}）；返回首次 102 错误，请稍后重试或核对参数。`;
+          } else if (staleHandling.refreshError) {
+            hint.note = '本地校验未发现参数问题，但刷新上游 schema 失败，未重试原调用；可能为上游服务异常或 schema 已更新，可用 _tool_schema 核对参数定义。';
+          } else if (staleHandling.refreshed && staleHandling.retried) {
+            hint.note = '本地校验未发现参数问题，已刷新 schema 并重试 1 次，上游仍返回 102；请用 _tool_schema 核对完整参数定义，或联系管理员排查上游工具定义。';
+          } else {
+            hint.note = '上游返回 102；本地校验未发现参数问题，请用 _tool_schema 核对完整参数定义。';
+          }
+          gatewayHint = hint;
+          console.log(
+            `[mcp] ${caller} ${name} code=102 gateway_hint: issues=${paramIssues.length} fields=${issues
+              .map((i) => i.field)
+              .join(',')} refreshed=${staleHandling.refreshed} retried=${staleHandling.retried}`
+          );
         }
-        // 102 且本地校验命中「缺必填」时，把可自愈的提示放在 message 最前面；
-        // 上游原文原样保留在后半段（透传：不修改上游返回内容，只做网关侧固定模板标注）。
-        const userMsg = gatewayHint
-          ? `缺少必填参数: ${(gatewayHint.missing_required as string[]).join(', ')}（按已同步的参数定义校验，详见 gateway_hint）。上游返回错误: ${msg}`
-          : `上游返回错误: ${msg}`;
+        // message 保持上游原文（透传红线：不改写上游错误语义，网关自己的说明全部放 gateway_hint）
+        const userMsg = msg;
         return errorResult(userMsg, {
           type: 'upstream_error',
           upstream: upId,
@@ -1470,7 +1609,8 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
       // bypass 工具（get_my_sids/ad_auth_shops 等店铺目录类）也按 user_shops 白名单裁剪；
       // 但绝不回退成「展示全部店铺」——白名单为空或裁剪后一行都不剩时只返回空结果 + 提示。
       if (Array.isArray(content)) {
-        let filteredContent = content as any[];
+        // 先剥 markdown 代码围栏再走店铺裁剪：否则上游返回 ```json {...}``` 时裁剪阶段 JSON.parse 失败会原样放行
+        let filteredContent = stripMarkdownFenceInContent(content) as any[];
         const isBypassTool = SHOP_SCOPE_BYPASS_TOOLS.has(tool?.tool_id ?? '');
         if (identity.kind === 'user' && !identity.all_shops && isShopScopedUpstream(upId)) {
           const allowedShops = new Set(getUserShopIds(identity.id));
@@ -1492,9 +1632,12 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
               console.warn(`[mcp] ${caller} ${name} 店铺裁剪跳过：user_shops 为空`);
             }
           } else {
-            const stat: ShopFilterStat = { removed: 0, kept: 0 };
+            const stat: ShopFilterStat = { removed: 0, kept: 0, unparsed: 0 };
             const idMap = buildShopIdMapping();
-            filteredContent = filterContentByShops(content, allowedShops, stat, idMap) as any[];
+            filteredContent = filterContentByShops(filteredContent, allowedShops, stat, idMap) as any[];
+            if (stat.unparsed > 0) {
+              console.warn(`[mcp] ${caller} ${name} 受限用户响应中有 ${stat.unparsed} 段文本无法解析为 JSON，未能执行店铺裁剪（已原样返回并记录告警）`);
+            }
             if (isBypassTool && stat.removed > 0 && stat.kept === 0) {
               // bypass 工具裁剪后一行都不剩（运营白名单与领星返回无交集）
               // → 返回空结果 + 提示，绝不保留全部店铺明细
@@ -1527,7 +1670,6 @@ function buildServer(fallbackIdentity: McpIdentity): Server {
         if (scrubStat.removed > 0) {
           console.log(`[mcp] ${caller} ${name} 已移除 ${scrubStat.removed} 个内网 URL 字段`);
         }
-        filteredContent = stripMarkdownFenceInContent(filteredContent) as any[];
         // bypass 工具（店铺目录类）→ 在返回里注入显式店铺提示，不让 agent 从大 JSON 里自己抽
         // 即使后面的数据很长，agent 第一眼也能看到可用 sid 列表 + 使用示例
         const isBypassToolForHint = SHOP_SCOPE_BYPASS_TOOLS.has(tool?.tool_id ?? '');
