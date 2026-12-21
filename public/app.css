@@ -250,3 +250,39 @@ td .desc { color: var(--muted); font-size: 12px; display: block;
 .billing-total-row { font-weight: 700; background: #f8fafc; }
 .billing-total-row td { border-top: 2px solid var(--border); }
 .cny-val { color: #d97706; font-weight: 600; }
+
+/* 包月分摊卡片 */
+.billing-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.billing-up-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+.billing-up-head { display: flex; align-items: center; gap: 6px; }
+.billing-up-fee { font-size: 18px; font-weight: 700; color: #6d28d9; }
+.billing-up-fee small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.alloc-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: #f1f5f9; margin: 10px 0; }
+.alloc-bar i { display: block; height: 100%; }
+.alloc-bar .alloc-ops { background: #d97706; }
+.alloc-bar .alloc-company { background: #a78bfa; }
+.billing-up-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px 12px; font-size: 12px; margin-bottom: 8px; }
+.billing-up-grid > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.billing-up-grid b { font-size: 14px; }
+.billing-up-verdict { font-size: 12px; border-radius: 6px; padding: 6px 10px; line-height: 1.5; }
+.billing-up-verdict.save { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.billing-up-verdict.over { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+.billing-up-verdict.idle { background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }
+.billing-up-verdict.flat { background: #f8fafc; color: #475569; border: 1px solid #e2e8f0; }
+
+/* 图表双栏 */
+.billing-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+.billing-chart-card { background: #fafbfc; border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; min-width: 0; }
+.billing-chart-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+
+/* 表格视觉线索 */
+.badge { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 999px; line-height: 18px; white-space: nowrap; }
+.badge-monthly { background: #ede9fe; color: #6d28d9; border: 1px solid #ddd6fe; }
+.badge-metered { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
+.up-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; flex-shrink: 0; }
+.cost-cell { min-width: 110px; }
+.share-bar { height: 4px; background: #f1f5f9; border-radius: 2px; margin-top: 4px; overflow: hidden; }
+.share-bar i { display: block; height: 100%; background: #f59e0b; border-radius: 2px; }
+.billing-company-row { background: #faf5ff; }
+.billing-company-row td { border-top: 1px solid var(--border); }
+.sim-delta { font-size: 11px; margin-left: 4px; }

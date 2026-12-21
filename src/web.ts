@@ -1173,6 +1173,31 @@ function sanitizeBillingRates(body: unknown): { ok: true; cfg: BillingRatesConfi
       }
       (item as Record<string, number | undefined>)[key] = Math.round(v * 1e6) / 1e6;
     }
+    // 计费模式：metered=按量计价（默认），monthly=包月固定费按成功调用量权重分摊
+    const modeRaw = (r as Record<string, unknown>).mode;
+    if (modeRaw !== undefined) {
+      if (modeRaw !== 'metered' && modeRaw !== 'monthly') {
+        return { ok: false, error: `上游 ${upstream} 的 mode 只能是 metered（按量）或 monthly（包月分摊）` };
+      }
+      item.mode = modeRaw;
+    }
+    const mfRaw = (r as Record<string, unknown>).monthly_fee;
+    if (mfRaw !== undefined) {
+      if (typeof mfRaw !== 'number' || !Number.isFinite(mfRaw) || mfRaw < 0 || mfRaw > 1e6) {
+        return { ok: false, error: `上游 ${upstream} 的 monthly_fee（包月费）必须是 0 ~ 1000000 之间的数字` };
+      }
+      item.monthly_fee = Math.round(mfRaw * 100) / 100;
+    }
+    const pctRaw = (r as Record<string, unknown>).company_bear_pct;
+    if (pctRaw !== undefined) {
+      if (typeof pctRaw !== 'number' || !Number.isFinite(pctRaw) || pctRaw < 0 || pctRaw > 100) {
+        return { ok: false, error: `上游 ${upstream} 的 company_bear_pct（公司兜底比例）必须是 0 ~ 100 之间的数字` };
+      }
+      item.company_bear_pct = Math.round(pctRaw * 100) / 100;
+    }
+    if (item.mode === 'monthly' && !(Number(item.monthly_fee) > 0)) {
+      return { ok: false, error: `上游 ${upstream} 选择包月分摊时必须填写大于 0 的包月费（元/月）` };
+    }
     if (Object.keys(item).length > 0) out.rates[upstream] = item;
   }
   return { ok: true, cfg: out };
@@ -1229,22 +1254,30 @@ apiRouter.get(
       return;
     }
     const report = getMonthlyBillingReport(m.month);
-    const headers = ['月份', '运营账号', '上游平台', '总调用数', '成功调用', '失败调用', '空壳调用', '消耗Credits', '自建分', '分摊金额(元)'];
+    const headers = ['月份', '运营账号', '上游平台', '计费模式', '总调用数', '成功调用', '失败调用', '空壳调用', '消耗Credits', '自建分', '单次分摊(元)', '应分摊金额(元)', '按量模拟价(元)'];
     const esc = (v: unknown) => {
       const s = v == null ? '' : String(v);
       if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
       return s;
     };
     const rows = report.items.map((it) => [
-      report.year_month, it.caller, it.upstream, it.total_calls,
+      report.year_month, it.caller, it.upstream, it.billing_mode === 'monthly' ? '包月' : '按量', it.total_calls,
       it.success_calls, it.failed_calls, it.empty_shell_calls,
-      it.total_credits, it.total_points, it.cost_cny.toFixed(2),
+      it.total_credits, it.total_points,
+      it.per_call_fee != null ? it.per_call_fee : '',
+      it.cost_cny.toFixed(2), it.metered_sim_cny.toFixed(2),
     ].map(esc).join(','));
     const totalRow = [
-      '总计', '', '', report.summary.total_calls, report.summary.success_calls,
-      '', '', report.summary.total_credits, report.summary.total_points, report.summary.total_cny.toFixed(2),
+      '总计', '', '', '', report.summary.total_calls, report.summary.success_calls,
+      '', '', report.summary.total_credits, report.summary.total_points, '',
+      report.summary.total_cny.toFixed(2), report.summary.total_metered_sim_cny.toFixed(2),
     ].map(esc).join(',');
-    const csv = '\uFEFF' + [headers.join(','), ...rows, totalRow].join('\r\n'); // BOM + CRLF，Excel 中文环境直接打开
+    // 公司承担行：包月兜底比例 + 当月无人使用的月费 + 分摊舍入差
+    const companyRow = [
+      '公司承担', '', '', '', '', '', '', '', '', '', '',
+      report.summary.total_company_cny.toFixed(2), '',
+    ].map(esc).join(',');
+    const csv = '\uFEFF' + [headers.join(','), ...rows, totalRow, companyRow].join('\r\n'); // BOM + CRLF，Excel 中文环境直接打开
     res.setHeader('Content-Disposition', `attachment; filename=billing_${report.year_month}.csv`);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.send(csv);

@@ -338,7 +338,7 @@
         <h2>运营费用分摊对账单</h2>
         <div class="muted" style="margin:-4px 0 12px 0;font-size:12px">
           账期按北京时间自然月；金额按当前单价对全历史重估（修改单价会同步影响已往月份，非账单固化）。
-          失败调用与空壳调用不产生分摊费用。
+          失败调用与空壳调用不产生分摊费用。包月上游（如买断月费的 SIF）按月费按成功调用量权重分摊给使用者，公司兜底比例 + 当月无人使用 + 舍入差由公司承担。
         </div>
         <div class="toolbar">
           <input type="month" id="billing-month" style="width:150px;padding:7px 8px;border-radius:8px;border:1px solid var(--border)" />
@@ -347,13 +347,24 @@
           <button id="btn-billing-rates" class="btn small">⚙️ 设置单价</button>
           <button id="btn-billing-export" class="btn small">📊 导出财务 CSV</button>
         </div>
-        <div id="billing-chart-wrap" style="position:relative;height:260px"><canvas id="chart-billing"></canvas></div>
+        <div id="billing-upstreams" class="billing-cards" style="display:none"></div>
+        <div class="billing-charts">
+          <div class="billing-chart-card">
+            <div class="billing-chart-title">分摊构成（运营 × 上游 + 公司承担）</div>
+            <div id="billing-chart-wrap" style="position:relative;height:250px"><canvas id="chart-billing"></canvas></div>
+          </div>
+          <div class="billing-chart-card">
+            <div class="billing-chart-title">实际分摊 vs 按量模拟（含包月月费线）</div>
+            <div id="billing-chart-cmp-wrap" style="position:relative;height:250px"><canvas id="chart-billing-cmp"></canvas></div>
+          </div>
+        </div>
         <div class="table-wrap" style="margin-top:14px">
           <table>
             <thead>
               <tr>
                 <th style="width:130px">运营账号</th>
                 <th style="width:110px">上游平台</th>
+                <th style="width:64px">计费</th>
                 <th style="width:80px">总调用</th>
                 <th style="width:80px">成功</th>
                 <th style="width:80px">失败</th>
@@ -361,6 +372,7 @@
                 <th style="width:100px">Credits</th>
                 <th style="width:90px">自建分</th>
                 <th style="width:130px">应分摊金额(元)</th>
+                <th style="width:120px">按量模拟(元)</th>
               </tr>
             </thead>
             <tbody id="billing-tbody"></tbody>
@@ -441,8 +453,9 @@
       </div>
       <div class="scroll" style="padding:4px 2px">
         <div class="muted" style="font-size:12px;margin-bottom:10px">
-          金额 = 成功Credits × Credits单价 + 有效调用 × 按次单价 + 自建分 × 分单价。
-          上游配置了任一非零单价后默认不再叠加自建分（防双重计费）；如确需叠加，可为该上游单独填「分单价」。
+          <b>按量计价</b>：金额 = 成功Credits × Credits单价 + 有效调用 × 按次单价 + 自建分 × 分单价。
+          上游配置了任一非零单价后默认不再叠加自建分（防双重计费）；如确需叠加，可为该上游单独填「分单价」。<br />
+          <b>包月分摊</b>：金额 = 包月费 × (1 − 公司兜底%) × 个人有效成功调用数 / 当月该上游总有效成功调用数（填「包月费」后此模式生效，按量单价仅用于报表「按量模拟」对比，不再叠加计费；当月无人有效调用则月费全额由公司承担）。
         </div>
         <div id="billing-rates-list"></div>
         <div class="row" style="margin-top:12px">

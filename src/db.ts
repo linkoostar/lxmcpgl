@@ -1478,18 +1478,34 @@ export function maskUpstreamKey(key: string): string {
 // ---------- 费用分摊（月度对账） ----------
 // 纯聚合层：只在 call_logs 上做月度 GROUP BY，不改表结构、不写新表。
 // 计费口径（三处一致：报表 / CSV / 前端展示都由这里算出）：
-//   金额 = 成功Credits × credit_price + 有效调用 × call_price + 自建分 × point_price
-//   - Credits 只计成功调用（上游失败是否扣费无法透传得知，默认拒绝计费）
-//   - 有效调用 = success=1 且非空壳（空壳行没有真实数据产出，不收按次费）
-//   - point_price：上游显式配置了 point_price 用之；否则只要该上游配置了
-//     任一非零 credit_price / call_price 就不再叠加分价（防双重计费）；
-//     都没配置才用 default_point_price（领星免费自建 → 只算自建分的口径）。
+//   按量模式（mode 缺省/metered）：
+//     金额 = 成功Credits × credit_price + 有效调用 × call_price + 自建分 × point_price
+//     - Credits 只计成功调用（上游失败是否扣费无法透传得知，默认拒绝计费）
+//     - 有效调用 = success=1 且非空壳（空壳行没有真实数据产出，不收按次费）
+//     - point_price：上游显式配置了 point_price 用之；否则只要该上游配置了
+//       任一非零 credit_price / call_price 就不再叠加分价（防双重计费）；
+//       都没配置才用 default_point_price（领星免费自建 → 只算自建分的口径）。
+//   包月模式（mode='monthly'，适用于「按月买断」的上游如 SIF 50 元/2000 积分）：
+//     月费是沉没成本——不管配额用没用完整月都已花掉，故按「参与度」分摊而非按量计价：
+//     金额 = 月费 × (1 − 公司兜底%) × (个人成功调用数 / 当月该上游总成功调用数)
+//     - 分摊用量 = 有效调用（success=1 且非空壳，与按量口径一致）；失败/空壳不参与分摊
+//     - 单次分摊额 = 月费 × (1 − 兜底%) / 当月该上游总有效调用数；每人 = 单次 × 自己调用数
+//     - 当月该上游 0 次有效调用 → 无人分摊，月费全额由公司承担（company_cny；长期无人用可考虑停订）
+//     - 每人金额按「分」向下取整（不向运营多收），舍入差 + 兜底比例 → 公司承担，
+//       恒有：运营分摊合计 + 公司承担 = 月费
+//     - 包月模式下按量单价不再计费（互斥防双重计费），仅用于「按量模拟价」对比列
+//     - 公司兜底比例 company_bear_pct 默认 0：只有 1 个使用者时他全额承担，全公司受益的工具可设比例兜底
 // 账期口径：Asia/Shanghai 自然月（财务），换算成 UTC 区间后与 ts（UTC ISO）比较。
+
+export type BillingMode = 'metered' | 'monthly';
 
 export interface BillingRate {
   credit_price?: number; // 元 / 上游 Credit
   call_price?: number; // 元 / 次有效调用
   point_price?: number; // 元 / 网关自建分（缺省时按回退规则取值）
+  mode?: BillingMode; // metered=按量计价（默认）；monthly=包月固定费按成功调用量权重分摊
+  monthly_fee?: number; // 元 / 月（仅 monthly 生效）
+  company_bear_pct?: number; // 公司兜底比例 0-100（仅 monthly 生效，默认 0）
 }
 
 export interface BillingRatesConfig {
@@ -1508,13 +1524,32 @@ export interface BillingReportItem {
   user_id: number | null;
   upstream: string;
   total_calls: number;
-  success_calls: number; // success=1 且非空壳（计 call_price 的口径）
+  success_calls: number; // success=1 且非空壳（计 call_price / 包月分摊权重的口径）
   failed_calls: number; // success=0
-  empty_shell_calls: number; // success=1 但空壳（不收按次费）
+  empty_shell_calls: number; // success=1 但空壳（不收按次费 / 不参与包月分摊）
   total_credits: number; // 仅成功调用
   total_points: number;
-  cost_cny: number; // 保留 2 位
+  cost_cny: number; // 保留 2 位（按量=计费金额；包月=按调用量权重分摊额）
+  billing_mode: BillingMode; // 该上游当月生效的计费模式
+  metered_sim_cny: number; // 按量模拟价：若该上游走按量单价会是多少（包月模式用于对比；按量模式 = cost_cny）
+  per_call_fee: number | null; // 包月模式：当月该上游单次有效调用分摊额（已扣公司兜底）；按量模式 null
   rate_usage: { credit_price: number; call_price: number; point_price: number };
+}
+
+/** 上游维度汇总（对账用：一张表看清每个上游的包月/按量、公司承担、按量对比） */
+export interface BillingUpstreamSummary {
+  upstream: string;
+  billing_mode: BillingMode;
+  monthly_fee: number; // 元/月（仅 monthly）
+  company_bear_pct: number; // 公司兜底比例 %（仅 monthly）
+  total_calls: number;
+  success_calls: number; // 有效调用（success=1 且非空壳）
+  total_credits: number;
+  total_points: number;
+  per_call_fee: number | null; // 包月：单次有效调用分摊额（已扣兜底）；无有效调用/按量 → null
+  allocated_cny: number; // 运营分摊合计（含按量计费）
+  company_cny: number; // 公司承担：包月兜底 + 无人使用/舍入差；按量恒 0
+  metered_sim_cny: number; // 按量模拟价合计
 }
 
 export interface MonthlyBillingPayload {
@@ -1527,7 +1562,9 @@ export interface MonthlyBillingPayload {
     success_calls: number;
     total_credits: number;
     total_points: number;
-    total_cny: number;
+    total_cny: number; // 运营应分摊合计
+    total_company_cny: number; // 公司承担合计（包月兜底 + 无人分摊 + 舍入差）
+    total_metered_sim_cny: number; // 全部按按量模拟的合计（对比用）
   };
   by_caller: Array<{
     caller: string;
@@ -1538,6 +1575,7 @@ export interface MonthlyBillingPayload {
     items: BillingReportItem[];
   }>;
   items: BillingReportItem[];
+  upstreams: BillingUpstreamSummary[];
 }
 
 export function isValidYearMonth(s: string): boolean {
@@ -1585,6 +1623,13 @@ export function getBillingRates(): BillingRatesConfig {
       if (cp !== undefined) item.credit_price = cp;
       if (kp !== undefined) item.call_price = kp;
       if (pp !== undefined) item.point_price = pp;
+      if ((r as BillingRate).mode === 'monthly') item.mode = 'monthly';
+      const mf = clampRate((r as BillingRate).monthly_fee);
+      if (mf !== undefined) item.monthly_fee = mf;
+      const pctRaw = (r as BillingRate).company_bear_pct;
+      if (typeof pctRaw === 'number' && Number.isFinite(pctRaw)) {
+        item.company_bear_pct = Math.round(Math.min(100, Math.max(0, pctRaw)) * 100) / 100;
+      }
       if (Object.keys(item).length > 0) rates[String(k).trim().slice(0, 64)] = item;
     }
   }
@@ -1606,6 +1651,15 @@ function pointPriceOf(rate: BillingRate | undefined, defaultPointPrice: number):
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+/** 向下取整到分（包月分摊用：宁少收不向运营多收，舍入差归公司承担） */
+function floor2(n: number): number {
+  return Math.floor(n * 100 + 1e-6) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 1e4) / 1e4;
 }
 
 /** 月度费用分摊报表（fail-soft：无数据月份返回全 0，不报错） */
@@ -1643,25 +1697,87 @@ export function getMonthlyBillingReport(yearMonth: string): MonthlyBillingPayloa
     total_points: number;
   }>;
 
+  // 每个上游当月汇总（包月模式要用「该上游总有效调用数」做权重分母；
+  // 已配置包月但当月 0 调用的上游也要出现，月费由公司全额承担）
+  const upstreamTotals = new Map<string, { calls: number; success: number; credits: number; points: number }>();
+  for (const r of rows) {
+    const t = upstreamTotals.get(r.upstream) ?? { calls: 0, success: 0, credits: 0, points: 0 };
+    t.calls += r.total_calls ?? 0;
+    t.success += r.success_calls ?? 0;
+    t.credits += r.total_credits ?? 0;
+    t.points += r.total_points ?? 0;
+    upstreamTotals.set(r.upstream, t);
+  }
+
+  // 包月上游预计算：单次分摊额 = 月费 × (1 − 兜底%) / 当月该上游总有效调用数
+  const monthlyInfo = new Map<string, { fee: number; pct: number; perCall: number | null }>();
+  for (const [u, rate] of Object.entries(rates.rates)) {
+    if (rate.mode !== 'monthly') continue;
+    const fee = rate.monthly_fee ?? 0;
+    const pct = Math.min(100, Math.max(0, rate.company_bear_pct ?? 0));
+    const totalSuccess = upstreamTotals.get(u)?.success ?? 0;
+    const perCall = totalSuccess > 0 && fee > 0 ? (fee * (1 - pct / 100)) / totalSuccess : null;
+    monthlyInfo.set(u, { fee, pct, perCall });
+    if (!upstreamTotals.has(u)) upstreamTotals.set(u, { calls: 0, success: 0, credits: 0, points: 0 });
+  }
+
   const items: BillingReportItem[] = rows.map((r) => {
     const rate = rates.rates[r.upstream];
     const creditPrice = rate?.credit_price ?? 0;
     const callPrice = rate?.call_price ?? 0;
     const pointPrice = pointPriceOf(rate, rates.default_point_price);
-    const cost =
-      (r.total_credits ?? 0) * creditPrice + (r.success_calls ?? 0) * callPrice + (r.total_points ?? 0) * pointPrice;
+    const credits = r.total_credits ?? 0;
+    const points = r.total_points ?? 0;
+    const successCalls = r.success_calls ?? 0;
+    // 按量模拟价：不管实际模式，都按按量公式套一遍（包月模式用于对比，按量模式即应缴金额）
+    const meteredSim = round2(credits * creditPrice + successCalls * callPrice + points * pointPrice);
+    const month = monthlyInfo.get(r.upstream);
+    let cost: number;
+    let perCallFee: number | null = null;
+    if (month) {
+      perCallFee = month.perCall;
+      cost = perCallFee !== null ? floor2(successCalls * perCallFee) : 0;
+    } else {
+      cost = meteredSim;
+    }
     return {
       caller: r.caller,
       user_id: r.user_id ?? null,
       upstream: r.upstream,
       total_calls: r.total_calls ?? 0,
-      success_calls: r.success_calls ?? 0,
+      success_calls: successCalls,
       failed_calls: r.failed_calls ?? 0,
       empty_shell_calls: r.empty_shell_calls ?? 0,
-      total_credits: Math.round((r.total_credits ?? 0) * 1e4) / 1e4,
-      total_points: Math.round((r.total_points ?? 0) * 1e4) / 1e4,
-      cost_cny: round2(cost),
+      total_credits: round4(credits),
+      total_points: round4(points),
+      cost_cny: cost,
+      billing_mode: month ? 'monthly' : 'metered',
+      metered_sim_cny: meteredSim,
+      per_call_fee: perCallFee !== null ? Math.round(perCallFee * 1e6) / 1e6 : null,
       rate_usage: { credit_price: creditPrice, call_price: callPrice, point_price: pointPrice },
+    };
+  });
+
+  // 上游维度汇总（对账核心：包月上游的 运营分摊 + 公司承担 = 月费）
+  const upstreams: BillingUpstreamSummary[] = [...upstreamTotals.keys()].sort().map((u) => {
+    const t = upstreamTotals.get(u)!;
+    const own = items.filter((it) => it.upstream === u);
+    const allocated = round2(own.reduce((a, b) => a + b.cost_cny, 0));
+    const sim = round2(own.reduce((a, b) => a + b.metered_sim_cny, 0));
+    const month = monthlyInfo.get(u);
+    return {
+      upstream: u,
+      billing_mode: month ? 'monthly' : 'metered',
+      monthly_fee: month ? month.fee : 0,
+      company_bear_pct: month ? month.pct : 0,
+      total_calls: t.calls,
+      success_calls: t.success,
+      total_credits: round4(t.credits),
+      total_points: round4(t.points),
+      per_call_fee: month && month.perCall !== null ? Math.round(month.perCall * 1e6) / 1e6 : null,
+      allocated_cny: allocated,
+      company_cny: month ? round2(Math.max(0, month.fee - allocated)) : 0,
+      metered_sim_cny: sim,
     };
   });
 
@@ -1683,10 +1799,12 @@ export function getMonthlyBillingReport(yearMonth: string): MonthlyBillingPayloa
   const summary = {
     total_calls: items.reduce((a, b) => a + b.total_calls, 0),
     success_calls: items.reduce((a, b) => a + b.success_calls, 0),
-    total_credits: Math.round(items.reduce((a, b) => a + b.total_credits, 0) * 1e4) / 1e4,
-    total_points: Math.round(items.reduce((a, b) => a + b.total_points, 0) * 1e4) / 1e4,
+    total_credits: round4(items.reduce((a, b) => a + b.total_credits, 0)),
+    total_points: round4(items.reduce((a, b) => a + b.total_points, 0)),
     total_cny: round2(items.reduce((a, b) => a + b.cost_cny, 0)),
+    total_company_cny: round2(upstreams.reduce((a, b) => a + b.company_cny, 0)),
+    total_metered_sim_cny: round2(items.reduce((a, b) => a + b.metered_sim_cny, 0)),
   };
 
-  return { year_month: yearMonth, since, until, rates, summary, by_caller, items };
+  return { year_month: yearMonth, since, until, rates, summary, by_caller, items, upstreams };
 }

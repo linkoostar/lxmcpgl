@@ -1480,18 +1480,37 @@ $('#btn-log-export').addEventListener('click', () => {
 
 /* ---------- 费用分摊（月度对账） ---------- */
 
+const BILLING_PALETTE = ['#2563eb', '#d97706', '#16a34a', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c'];
+
 const billingState = {
   month: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 7), // 上海时间当前月
   report: null,
   chart: null,
+  chartCmp: null,
+  upColors: null,
 };
+
+function billingColorOf(upstream) {
+  return (billingState.upColors && billingState.upColors.get(upstream)) || '#64748b';
+}
+
+function buildBillingColors(report) {
+  const names = [];
+  for (const u of report.upstreams || []) names.push(u.upstream);
+  for (const it of report.items || []) if (!names.includes(it.upstream)) names.push(it.upstream);
+  const map = new Map();
+  names.forEach((n, i) => map.set(n, BILLING_PALETTE[i % BILLING_PALETTE.length]));
+  billingState.upColors = map;
+}
 
 async function loadBilling() {
   $('#billing-month').value = billingState.month;
   try {
     const report = await api('/billing/report?month=' + encodeURIComponent(billingState.month));
     billingState.report = report;
+    buildBillingColors(report);
     renderBillingSummary(report);
+    renderBillingUpstreams(report);
     renderBillingTable(report);
     renderBillingChart(report);
   } catch (e) {
@@ -1501,72 +1520,270 @@ async function loadBilling() {
 
 function renderBillingSummary(report) {
   const s = report.summary;
+  const ops = s.total_cny ?? 0;
+  const company = s.total_company_cny ?? 0;
+  const sim = s.total_metered_sim_cny ?? 0;
+  const totalCost = ops + company;
+  const monthlyUps = (report.upstreams || []).filter((u) => u.billing_mode === 'monthly');
+  const monthlyFee = monthlyUps.reduce((a, u) => a + (u.monthly_fee || 0), 0);
+  const monthlyAlloc = monthlyUps.reduce((a, u) => a + (u.allocated_cny || 0), 0);
+  const monthlyCompany = monthlyUps.reduce((a, u) => a + (u.company_cny || 0), 0);
+  const delta = totalCost - sim;
+  let deltaHtml;
+  if (delta > 0.004) deltaHtml = `<span style="color:#dc2626">实际总成本比按量口径多花 ¥${delta.toFixed(2)}（超支）</span>`;
+  else if (delta < -0.004) deltaHtml = `<span style="color:#059669">实际总成本比按量口径节省 ¥${Math.abs(delta).toFixed(2)}</span>`;
+  else deltaHtml = '实际总成本与按量口径持平';
+  const monthlySub = monthlyUps.length
+    ? `${monthlyUps.length} 个包月上游 · 运营分摊 ¥${monthlyAlloc.toFixed(2)} / 公司承担 ¥${monthlyCompany.toFixed(2)}`
+    : '当月无包月上游（全部按量计价）';
   $('#billing-summary').innerHTML = `
-    <div class="log-stat-card credits"><div class="label">本月总分摊费用</div><div class="value cny-val">¥ ${s.total_cny.toFixed(2)}</div></div>
-    <div class="log-stat-card success"><div class="label">有效调用次数</div><div class="value">${s.success_calls}</div><div class="muted" style="font-size:12px;margin-top:4px">总调用 ${s.total_calls}（含失败/空壳，不计费）</div></div>
+    <div class="log-stat-card credits"><div class="label">运营分摊合计（向使用者收）</div><div class="value cny-val">¥ ${ops.toFixed(2)}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">公司承担 ¥${company.toFixed(2)} · 全月总成本 ¥${totalCost.toFixed(2)}</div></div>
+    <div class="log-stat-card"><div class="label">包月固定月费合计</div><div class="value" style="color:#6d28d9">¥ ${monthlyFee.toFixed(2)}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${monthlySub}</div></div>
+    <div class="log-stat-card"><div class="label">按量模拟对照（若全按按量单价）</div><div class="value" style="color:#0284c7">¥ ${sim.toFixed(2)}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${deltaHtml}</div></div>
+    <div class="log-stat-card success"><div class="label">有效调用次数</div><div class="value">${s.success_calls}</div><div class="muted" style="font-size:12px;margin-top:4px">总调用 ${s.total_calls}（失败/空壳不参与分摊）</div></div>
     <div class="log-stat-card credits"><div class="label">上游 Credits 消耗</div><div class="value" style="color:#d97706">${Number(s.total_credits).toLocaleString()}</div></div>
     <div class="log-stat-card credits"><div class="label">网关自建分</div><div class="value" style="color:#16a34a">${Number(s.total_points).toLocaleString()}</div></div>
   `;
 }
 
+function renderBillingUpstreams(report) {
+  const el = $('#billing-upstreams');
+  if (!el) return;
+  const ups = (report.upstreams || []).filter((u) => u.billing_mode === 'monthly');
+  if (!ups.length) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  el.style.display = '';
+  el.innerHTML = ups.map((u) => {
+    const fee = u.monthly_fee || 0;
+    const alloc = u.allocated_cny || 0;
+    const comp = u.company_cny || 0;
+    const sim = u.metered_sim_cny || 0;
+    const allocPct = fee > 0 ? Math.min(100, (alloc / fee) * 100) : 0;
+    const compPct = Math.max(0, 100 - allocPct);
+    const perCall = u.per_call_fee != null ? `¥${Number(u.per_call_fee.toFixed(4))}` : '—';
+    let verdictCls = 'flat';
+    let verdictHtml = `按量模拟 ¥${sim.toFixed(2)} 与月费持平`;
+    if ((u.success_calls || 0) === 0) {
+      verdictCls = 'idle';
+      verdictHtml = `当月无有效调用：月费 ¥${fee.toFixed(2)} 全额由公司承担 — 建议评估停订，或切换为按量计价`;
+    } else {
+      const diff = sim - fee;
+      const simPct = fee > 0 ? Math.round((sim / fee) * 100) : 0;
+      if (diff > 0.004) {
+        verdictCls = 'save';
+        verdictHtml = `按量模拟 ¥${sim.toFixed(2)} vs 月费 ¥${fee.toFixed(2)} → <b>包月节省 ¥${diff.toFixed(2)}</b>（按量用量相当于月费的 ${simPct}%）`;
+      } else if (diff < -0.004) {
+        verdictCls = 'over';
+        verdictHtml = `按量模拟 ¥${sim.toFixed(2)} vs 月费 ¥${fee.toFixed(2)} → <b>包月超支 ¥${Math.abs(diff).toFixed(2)}</b>（按量用量仅相当于月费的 ${simPct}%）`;
+      }
+    }
+    return `<div class="billing-up-card">
+      <div class="billing-up-head">
+        <span class="up-dot" style="background:${billingColorOf(u.upstream)}"></span>
+        <b>${escapeHtml(u.upstream)}</b>
+        <span class="badge badge-monthly">包月</span>
+        ${u.company_bear_pct > 0 ? `<span class="muted">公司兜底 ${u.company_bear_pct}%</span>` : ''}
+        <span class="spacer"></span>
+        <span class="billing-up-fee">¥${fee.toFixed(2)} <small>/月</small></span>
+      </div>
+      <div class="alloc-bar" title="运营分摊 ¥${alloc.toFixed(2)}（${allocPct.toFixed(1)}%） / 公司承担 ¥${comp.toFixed(2)}（${compPct.toFixed(1)}%）">
+        <i class="alloc-ops" style="width:${allocPct.toFixed(1)}%"></i>
+        <i class="alloc-company" style="width:${compPct.toFixed(1)}%"></i>
+      </div>
+      <div class="billing-up-grid">
+        <div><span class="muted">有效成功调用</span><b>${u.success_calls || 0} 次</b></div>
+        <div><span class="muted">单次分摊</span><b>${perCall}</b></div>
+        <div><span class="muted">运营分摊（${allocPct.toFixed(1)}%）</span><b class="cny-val">¥${alloc.toFixed(2)}</b></div>
+        <div><span class="muted">公司承担（${compPct.toFixed(1)}%）</span><b style="color:#7c3aed">¥${comp.toFixed(2)}</b></div>
+      </div>
+      <div class="billing-up-verdict ${verdictCls}">${verdictHtml}</div>
+    </div>`;
+  }).join('');
+}
+
 function renderBillingTable(report) {
   const tbody = $('#billing-tbody');
   if (!report.items.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px 0">该月份暂无调用数据</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="11" class="muted" style="text-align:center;padding:24px 0">该月份暂无调用数据</td></tr>`;
     return;
   }
+  const maxCost = Math.max(...report.items.map((it) => it.cost_cny || 0), 0);
   // 按账号视觉聚合：同一账号只在首行显示名称
   let rows = report.by_caller.map((g) =>
     g.items.map((it, i) => {
       const callerCell = i === 0 ? `<b>${escapeHtml(g.caller)}</b>` : '';
+      const isMonthly = it.billing_mode === 'monthly';
+      const modeCell = isMonthly
+        ? `<span class="badge badge-monthly" title="包月固定费按成功调用量权重分摊${it.per_call_fee != null ? `；单次分摊 ¥${Number(it.per_call_fee.toFixed(4))}` : ''}">包月</span>`
+        : `<span class="badge badge-metered" title="按量计价">按量</span>`;
+      const sim = it.metered_sim_cny ?? it.cost_cny;
+      const pct = maxCost > 0 ? Math.max(2, (it.cost_cny / maxCost) * 100) : 0;
+      let simExtra = '';
+      if (isMonthly) {
+        const d = sim - it.cost_cny;
+        if (d > 0.004) simExtra = `<span class="sim-delta" style="color:#047857">省¥${d.toFixed(2)}</span>`;
+        else if (d < -0.004) simExtra = `<span class="sim-delta" style="color:#dc2626">超¥${Math.abs(d).toFixed(2)}</span>`;
+      }
       return `<tr>
         <td>${callerCell}</td>
-        <td>${escapeHtml(it.upstream)}</td>
+        <td><span class="up-dot" style="background:${billingColorOf(it.upstream)}"></span>${escapeHtml(it.upstream)}</td>
+        <td>${modeCell}</td>
         <td>${it.total_calls}</td>
         <td>${it.success_calls}</td>
         <td>${it.failed_calls > 0 ? `<span style="color:#dc2626">${it.failed_calls}</span>` : '0'}</td>
         <td>${it.empty_shell_calls > 0 ? `<span class="muted">${it.empty_shell_calls}</span>` : '0'}</td>
         <td>${it.total_credits ? Number(it.total_credits).toLocaleString() : '0'}</td>
         <td>${it.total_points ? Number(it.total_points).toLocaleString() : '0'}</td>
-        <td class="cny-val">¥ ${it.cost_cny.toFixed(2)}</td>
+        <td><div class="cost-cell"><span class="cny-val">¥ ${it.cost_cny.toFixed(2)}</span><div class="share-bar"><i style="width:${pct.toFixed(1)}%"></i></div></div></td>
+        <td class="muted">¥ ${sim.toFixed(2)}${simExtra}</td>
       </tr>`;
     }).join('')
   ).join('');
   const s = report.summary;
   rows += `<tr class="billing-total-row">
-    <td>总计</td><td>—</td><td>${s.total_calls}</td><td>${s.success_calls}</td><td>—</td><td>—</td>
+    <td>总计</td><td>—</td><td>—</td><td>${s.total_calls}</td><td>${s.success_calls}</td><td>—</td><td>—</td>
     <td>${Number(s.total_credits).toLocaleString()}</td><td>${Number(s.total_points).toLocaleString()}</td>
     <td class="cny-val">¥ ${s.total_cny.toFixed(2)}</td>
+    <td class="muted">¥ ${(s.total_metered_sim_cny ?? 0).toFixed(2)}</td>
+  </tr>`;
+  const company = s.total_company_cny ?? 0;
+  rows += `<tr class="billing-total-row billing-company-row">
+    <td>公司承担</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>
+    <td class="cny-val" style="color:#7c3aed" title="包月兜底 + 当月无人有效调用 + 舍入差">¥ ${company.toFixed(2)}</td>
+    <td class="muted">—</td>
   </tr>`;
   tbody.innerHTML = rows;
 }
 
 function renderBillingChart(report) {
   if (typeof Chart === 'undefined') return;
-  const canvas = $('#chart-billing');
-  if (billingState.chart) { billingState.chart.destroy(); billingState.chart = null; }
-  const callers = report.by_caller;
+  for (const k of ['chart', 'chartCmp']) {
+    if (billingState[k]) { billingState[k].destroy(); billingState[k] = null; }
+  }
+  const callers = report.by_caller || [];
   if (!callers.length) {
     $('#billing-chart-wrap').style.display = 'none';
+    $('#billing-chart-cmp-wrap').style.display = 'none';
     return;
   }
   $('#billing-chart-wrap').style.display = '';
-  billingState.chart = new Chart(canvas, {
+  $('#billing-chart-cmp-wrap').style.display = '';
+  renderBillingStackChart(report);
+  renderBillingCompareChart(report);
+}
+
+function renderBillingStackChart(report) {
+  const callers = report.by_caller;
+  const ups = (report.upstreams || [])
+    .map((u) => u.upstream)
+    .filter((up) => callers.some((g) => {
+      const it = g.items.find((x) => x.upstream === up);
+      return it && it.cost_cny > 0;
+    }));
+  const company = report.summary.total_company_cny ?? 0;
+  const labels = callers.map((g) => g.caller);
+  const showCompany = company > 0.004;
+  if (showCompany) labels.push('公司承担');
+  const datasets = ups.map((up) => ({
+    label: up,
+    data: callers
+      .map((g) => {
+        const it = g.items.find((x) => x.upstream === up);
+        return it ? it.cost_cny : 0;
+      })
+      .concat(showCompany ? [0] : []),
+    backgroundColor: billingColorOf(up),
+    borderRadius: 4,
+    stack: 'cost',
+  }));
+  if (showCompany) {
+    datasets.push({
+      label: '公司承担',
+      data: callers.map(() => 0).concat([Math.round(company * 100) / 100]),
+      backgroundColor: '#94a3b8',
+      borderRadius: 4,
+      stack: 'cost',
+    });
+  }
+  billingState.chart = new Chart($('#chart-billing'), {
     type: 'bar',
-    data: {
-      labels: callers.map((g) => g.caller),
-      datasets: [{
-        label: '应分摊金额(元)',
-        data: callers.map((g) => g.total_cny),
-        backgroundColor: 'rgba(217,119,6,0.75)',
-        borderRadius: 6,
-      }],
-    },
+    data: { labels, datasets },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: { y: { beginAtZero: true, ticks: { callback: (v) => '¥' + v } } },
+      plugins: {
+        legend: { position: 'bottom', labels: { boxWidth: 10, boxHeight: 10, font: { size: 11 } } },
+        tooltip: {
+          filter: (ctx) => Number(ctx.raw) > 0,
+          callbacks: {
+            footer: (items) => '合计: ¥' + items.reduce((s, it) => s + Number(it.raw || 0), 0).toFixed(2),
+          },
+        },
+      },
+      scales: {
+        x: { stacked: true, grid: { display: false } },
+        y: { stacked: true, beginAtZero: true, ticks: { callback: (v) => '¥' + v } },
+      },
+    },
+  });
+}
+
+function renderBillingCompareChart(report) {
+  const callers = report.by_caller;
+  const monthlyUps = (report.upstreams || []).filter((u) => u.billing_mode === 'monthly');
+  const feeTotal = monthlyUps.reduce((a, u) => a + (u.monthly_fee || 0), 0);
+  const datasets = [
+    {
+      label: '实际分摊',
+      data: callers.map((g) => g.total_cny),
+      backgroundColor: 'rgba(217,119,6,0.85)',
+      borderRadius: 5,
+    },
+    {
+      label: '按量模拟',
+      data: callers.map((g) =>
+        Math.round(g.items.reduce((a, it) => a + (it.metered_sim_cny ?? it.cost_cny), 0) * 100) / 100
+      ),
+      backgroundColor: 'rgba(56,189,248,0.75)',
+      borderRadius: 5,
+    },
+  ];
+  if (feeTotal > 0) {
+    datasets.push({
+      type: 'line',
+      label: '包月月费合计',
+      data: callers.map(() => feeTotal),
+      borderColor: '#7c3aed',
+      borderDash: [6, 4],
+      borderWidth: 2,
+      pointRadius: 0,
+      fill: false,
+    });
+  }
+  billingState.chartCmp = new Chart($('#chart-billing-cmp'), {
+    type: 'bar',
+    data: { labels: callers.map((g) => g.caller), datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { position: 'bottom', labels: { boxWidth: 10, boxHeight: 10, font: { size: 11 } } },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => `${ctx.dataset.label}: ¥${Number(ctx.raw || 0).toFixed(2)}`,
+          },
+        },
+      },
+      scales: {
+        x: { grid: { display: false } },
+        y: { beginAtZero: true, ticks: { callback: (v) => '¥' + v } },
+      },
     },
   });
 }
@@ -1614,13 +1831,22 @@ async function openBillingRates() {
   const upstreamIds = [...new Set([...(data.upstreams || []), ...Object.keys(data.rates.rates || {})])];
   list.innerHTML = upstreamIds.map((id) => {
     const r = (data.rates.rates || {})[id] || {};
-    return `<div class="row" style="margin-bottom:8px">
-      <code style="width:110px">${escapeHtml(id)}</code>
+    const mode = r.mode === 'monthly' ? 'monthly' : 'metered';
+    return `<div class="row wrap" style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px dashed var(--border)">
+      <code style="width:96px;font-weight:600">${escapeHtml(id)}</code>
+      <select data-upstream="${escapeHtml(id)}" data-rate="mode" style="width:110px" title="计费模式">
+        <option value="metered"${mode === 'metered' ? ' selected' : ''}>按量计价</option>
+        <option value="monthly"${mode === 'monthly' ? ' selected' : ''}>包月分摊</option>
+      </select>
       ${BILLING_RATE_LABELS.map(([k, label]) => {
         const v = r[k];
         return `<input type="number" min="0" step="0.0001" data-upstream="${escapeHtml(id)}" data-rate="${k}"
           placeholder="${label}" value="${v !== undefined ? v : ''}" style="width:130px" title="${label}" />`;
       }).join('')}
+      <input type="number" min="0" step="0.01" data-upstream="${escapeHtml(id)}" data-rate="monthly_fee"
+        placeholder="包月费(元/月)" value="${r.monthly_fee !== undefined ? r.monthly_fee : ''}" style="width:120px" title="包月费 元/月（仅包月分摊模式生效）" />
+      <input type="number" min="0" max="100" step="1" data-upstream="${escapeHtml(id)}" data-rate="company_bear_pct"
+        placeholder="公司兜底%" value="${r.company_bear_pct !== undefined ? r.company_bear_pct : ''}" style="width:100px" title="公司兜底比例 0-100（仅包月分摊模式生效，默认 0=全部由使用者分摊）" />
     </div>`;
   }).join('') || '<div class="muted">暂无上游，先在「系统设置」添加并启用上游</div>';
   $('#billing-dpp').value = data.rates.default_point_price ?? '';
@@ -1634,15 +1860,25 @@ $('#billing-mask').addEventListener('click', (e) => { if (e.target === $('#billi
 
 $('#billing-rates-save').addEventListener('click', async () => {
   const rates = {};
-  for (const inp of document.querySelectorAll('#billing-rates-list input[data-upstream]')) {
+  for (const inp of document.querySelectorAll('#billing-rates-list [data-upstream][data-rate]')) {
     const id = inp.dataset.upstream, k = inp.dataset.rate;
+    if (k === 'mode') {
+      (rates[id] ??= {}).mode = inp.value === 'monthly' ? 'monthly' : 'metered';
+      continue;
+    }
     if (inp.value === '') continue;
     const v = Number(inp.value);
     if (!Number.isFinite(v) || v < 0) {
-      $('#billing-rates-tip').textContent = `${id} 的单价必须是非负数字`;
+      $('#billing-rates-tip').textContent = `${id} 的 ${k} 必须是非负数字`;
       return;
     }
     (rates[id] ??= {})[k] = v;
+  }
+  for (const [id, r] of Object.entries(rates)) {
+    if (r.mode === 'monthly' && !(Number(r.monthly_fee) > 0)) {
+      $('#billing-rates-tip').textContent = `${id} 选择包月分摊时必须填写大于 0 的包月费`;
+      return;
+    }
   }
   const dppRaw = $('#billing-dpp').value;
   const dpp = dppRaw === '' ? NaN : Number(dppRaw);
