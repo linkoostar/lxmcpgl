@@ -1091,9 +1091,11 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
   avg_ms: number | null;
   total_credits: number;
   total_gateway_points: number;
-  upstream_stats: Array<{ upstream: string; count: number; credits: number; gateway_points: number; avg_ms: number }>;
-  top_tools: Array<{ tool_name: string; upstream: string; count: number; credits: number; gateway_points: number }>;
-  top_callers: Array<{ caller: string; count: number; credits: number; gateway_points: number; upstream_breakdown: Array<{ upstream: string; count: number; credits: number; gateway_points: number }> }>;
+  upstream_stats: Array<{ upstream: string; count: number; success: number; failed: number; credits: number; gateway_points: number; avg_ms: number }>;
+  top_tools: Array<{ tool_name: string; upstream: string; count: number; success_count: number; failed_count: number; credits: number; gateway_points: number; charged_count: number }>;
+  failed_tools: Array<{ upstream: string; tool_name: string; failed_count: number; total_count: number }>;
+  error_top: Array<{ error: string; count: number }>;
+  top_callers: Array<{ caller: string; count: number; avg_ms: number; credits: number; gateway_points: number; upstream_breakdown: Array<{ upstream: string; count: number; credits: number; gateway_points: number }> }>;
 } {
   // call_logs where（ts 字段）
   const { where: clWhere, args: clArgs } = buildCallLogsWhere(opts);
@@ -1148,9 +1150,12 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
   // upstream 维度汇总 —— call_logs 单独算 count/avg/gateway_points，cost_logs 单独算 credits，最后 JOIN 回来
   // 避免 COUNT(*) 在多对多 JOIN 时被放大
   const upstreamCount = db
-    .prepare(`SELECT upstream, COUNT(*) AS count, AVG(duration_ms) AS avg_ms, COALESCE(SUM(gateway_points), 0) AS gateway_points
+    .prepare(`SELECT upstream, COUNT(*) AS count,
+                     COALESCE(SUM(success), 0) AS success,
+                     COALESCE(SUM(CASE WHEN success=0 THEN 1 ELSE 0 END), 0) AS failed,
+                     AVG(duration_ms) AS avg_ms, COALESCE(SUM(gateway_points), 0) AS gateway_points
               FROM call_logs ${clWhere} GROUP BY upstream`)
-    .all(...clArgs) as Array<{ upstream: string; count: number; avg_ms: number | null; gateway_points: number }>;
+    .all(...clArgs) as Array<{ upstream: string; count: number; success: number; failed: number; avg_ms: number | null; gateway_points: number }>;
 
   const upstreamCredits = db
     .prepare(`SELECT upstream, COALESCE(SUM(cost_credits), 0) AS credits
@@ -1162,11 +1167,33 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
     .map((u) => ({
       upstream: u.upstream,
       count: u.count,
+      success: Number(u.success ?? 0),
+      failed: Number(u.failed ?? 0),
       credits: creditsMap.get(u.upstream) ?? 0,
       gateway_points: Number(u.gateway_points),
       avg_ms: u.avg_ms != null ? Math.round(Number(u.avg_ms)) : 0,
     }))
     .sort((a, b) => b.count - a.count);
+
+  // 失败诊断：失败次数最多的工具 Top 5（按失败绝对数排，避免高频工具淹没高失败率工具）
+  const failedTools = db
+    .prepare(`SELECT upstream, tool_name,
+                     SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) AS failed_count,
+                     COUNT(*) AS total_count
+              FROM call_logs ${clWhere}
+              GROUP BY upstream, tool_name
+              HAVING SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) > 0
+              ORDER BY failed_count DESC, total_count DESC LIMIT 5`)
+    .all(...clArgs) as Array<{ upstream: string; tool_name: string; failed_count: number; total_count: number }>;
+
+  // 错误消息前缀 Top 5（截前 100 字符分组，避免长 tail 噪声；空错误不计）
+  const errorWhere = clWhere ? `${clWhere} AND` : 'WHERE';
+  const errorTop = db
+    .prepare(`SELECT TRIM(COALESCE(error, '')) AS error, COUNT(*) AS count
+              FROM call_logs ${errorWhere} success = 0 AND error IS NOT NULL AND TRIM(error) <> ''
+              GROUP BY substr(TRIM(error), 1, 100)
+              ORDER BY count DESC LIMIT 5`)
+    .all(...clArgs) as Array<{ error: string; count: number }>;
 
   // 全局总 credits（独立 SUM，不跟 call_logs JOIN）
   const totalCreditsRow = db
@@ -1208,9 +1235,9 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
   // admin 调用 user_id=NULL；call_logs 里 caller 存的是 username（admin/运营用户名）
   // 所以需要通过 users 表 JOIN：call_logs.caller = users.username 对应 cost_logs.user_id = users.id
   const callersRaw = db
-    .prepare(`SELECT caller, COUNT(*) AS count, COALESCE(SUM(gateway_points), 0) AS gateway_points
-              FROM call_logs ${clWhere} GROUP BY caller ORDER BY count DESC LIMIT 6`)
-    .all(...clArgs) as Array<{ caller: string; count: number; gateway_points: number }>;
+    .prepare(`SELECT caller, COUNT(*) AS count, AVG(duration_ms) AS avg_ms, COALESCE(SUM(gateway_points), 0) AS gateway_points
+              FROM call_logs ${clWhere} GROUP BY caller ORDER BY count DESC LIMIT 50`)
+    .all(...clArgs) as Array<{ caller: string; count: number; avg_ms: number | null; gateway_points: number }>;
 
   const callersCredits = db
     .prepare(`SELECT COALESCE(u.username, 'admin') AS caller, c.upstream,
@@ -1260,6 +1287,7 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
     return {
       caller: c.caller,
       count: c.count,
+      avg_ms: c.avg_ms != null ? Math.round(Number(c.avg_ms)) : 0,
       credits: creditInfo?.total ?? 0,
       gateway_points: Number(c.gateway_points),
       upstream_breakdown: breakdown.sort((a, b) => b.count - a.count),
@@ -1277,6 +1305,13 @@ export function getCallLogStats(opts: CallLogStatsOpts = {}): {
     total_gateway_points: Number(summary.total_gateway_points ?? 0),
     upstream_stats: upstreamStats,
     top_tools: topTools,
+    failed_tools: failedTools.map((t) => ({
+      upstream: t.upstream,
+      tool_name: t.tool_name,
+      failed_count: Number(t.failed_count ?? 0),
+      total_count: Number(t.total_count ?? 0),
+    })),
+    error_top: errorTop.map((e) => ({ error: String(e.error ?? ''), count: Number(e.count ?? 0) })),
     top_callers: topCallers,
   };
 }

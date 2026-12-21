@@ -1105,7 +1105,7 @@ function escapeHtml(s) {
 
 /* ---------- 调用统计 ---------- */
 
-const logState = { q: '', upstream: '', caller: '', success: '', since: '', until: '', preset: '7', granularity: 'day', page: 1, pageSize: 50, total: 0 };
+const logState = { q: '', upstream: '', caller: '', success: '', since: '', until: '', preset: '7', granularity: 'day', toolMetric: 'calls', page: 1, pageSize: 50, total: 0 };
 
 // Chart.js 实例（切换 filter/granularity 时 destroy 重建）
 const chartInstances = { trend: null, tools: null };
@@ -1152,11 +1152,11 @@ async function loadLogs() {
   ]);
   renderLogStats(stats, trend);
 
-  // 填充调用者筛选下拉
+  // 填充调用者筛选下拉（保留当前选中，供调用者分布下钻）
   const sel = $('#log-caller-filter');
-  sel.innerHTML = '<option value="">全部调用者</option>';
-  sel.append(new Option('admin', 'admin'));
-  for (const u of callers.items) sel.append(new Option(u.username, u.username));
+  const callerNames = [...new Set(['admin', ...callers.items.map((u) => u.username), ...(logState.caller ? [logState.caller] : [])])];
+  sel.innerHTML = '<option value="">全部调用者</option>' +
+    callerNames.map((n) => `<option value="${escapeHtml(n)}" ${logState.caller === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
 
   // 填充 upstream 筛选下拉
   const usel = $('#log-upstream-filter');
@@ -1167,105 +1167,237 @@ async function loadLogs() {
   await loadLogList();
 }
 
+/* 上游配色（调用统计页统一：表格 / 堆叠条 / 图表同色） */
+const LOG_PALETTE = ['#2563eb', '#d97706', '#16a34a', '#7c3aed', '#0891b2', '#db2777', '#65a30d', '#ea580c'];
+const logUpColors = new Map();
+
+function logLabel(upstream) {
+  return upstream && String(upstream).trim() ? upstream : '内置/未归属';
+}
+
+function logColorOf(upstream) {
+  if (!upstream || !String(upstream).trim()) return '#94a3b8';
+  return logUpColors.get(upstream) || '#64748b';
+}
+
+function buildLogColors(stats) {
+  logUpColors.clear();
+  let i = 0;
+  for (const u of stats.upstream_stats || []) {
+    if (u.upstream && String(u.upstream).trim()) {
+      logUpColors.set(u.upstream, LOG_PALETTE[i % LOG_PALETTE.length]);
+      i++;
+    }
+  }
+}
+
+/** 带筛选条件跳转到下方调用记录（下钻） */
+function drillLogs({ q = '', upstream = '', caller = '', success = '' }) {
+  logState.q = q;
+  logState.upstream = upstream;
+  logState.caller = caller;
+  logState.success = success;
+  logState.page = 1;
+  $('#log-search').value = q;
+  $('#log-success-filter').value = success;
+  loadLogs().catch((e) => toast(e.message));
+}
+
 function renderLogStats(stats, trend) {
   const root = $('#log-stats');
-  const rate = stats.total > 0 ? ((stats.success / stats.total) * 100).toFixed(1) + '%' : '—';
-  const topTools = (stats.top_tools || []).slice(0, 8);
-  const topCallers = (stats.top_callers || []).slice(0, 5);
-
-  // chip 双分：upstream_credits（橙）+ gateway_points（绿）
-  const fmtCred = (v) => v > 0 ? ` <b style="color:#d97706">${Number(v).toFixed(1)}pt</b>` : '';
-  const fmtGw = (v) => v > 0 ? ` <b style="color:#16a34a">${Number(v).toFixed(1)}gw</b>` : '';
-
-  const toolChips = topTools.map((t) => {
-    const fail = t.failed_count > 0 ? ` <span style="color:#dc2626">⚠${t.failed_count}</span>` : '';
-    return `<span class="chip" title="成功${t.success_count}/${t.count}，失败${t.failed_count}，upstream_credits=${t.credits}，gateway_points=${t.gateway_points}">${escapeHtml(t.tool_name)} <b>×${t.count}</b>${fmtCred(t.credits)}${fmtGw(t.gateway_points)}${fail}</span>`;
-  }).join('') || '<span class="muted">—</span>';
-
-  const callerChips = topCallers.map((t) => {
-    const upParts = (t.upstream_breakdown || []).map(b => `${b.upstream}: ${b.count}次 / upstream ${b.credits} / gw ${b.gateway_points}`).join(', ');
-    const tip = upParts ? `共 ${t.count} 次，upstream ${t.credits}pt，gateway ${t.gateway_points}pt\n` + upParts : '';
-    return `<span class="chip caller" title="${escapeHtml(tip)}">${escapeHtml(t.caller)} <b>×${t.count}</b>${fmtCred(t.credits)}${fmtGw(t.gateway_points)}</span>`;
-  }).join('') || '<span class="muted">—</span>';
-
-  // upstream 汇总条
-  const ups = stats.upstream_stats || [];
-  const upHtml = ups.map((u) => {
-    const credBadge = u.credits > 0 ? ` <b style="color:#d97706">${u.credits} credits</b>` : '';
-    const gwBadge = u.gateway_points > 0 ? ` <b style="color:#16a34a">${u.gateway_points} gw</b>` : '';
-    return `<span class="chip">${escapeHtml(u.upstream)} ×${u.count}${credBadge}${gwBadge}</span>`;
-  }).join('') || '<span class="muted">—</span>';
-
+  buildLogColors(stats);
+  const rate = stats.total > 0 ? (stats.success / stats.total) * 100 : null;
+  const rateText = rate != null ? rate.toFixed(1) + '%' : '—';
+  const failRate = rate != null ? (100 - rate).toFixed(1) + '%' : '—';
   const totalUpstream = Number(stats.total_credits || 0);
   const totalGw = Number(stats.total_gateway_points || 0);
+  const ups = stats.upstream_stats || [];
+  const upNonEmpty = ups.filter((u) => u.upstream && String(u.upstream).trim());
+  const slowest = upNonEmpty.slice().sort((a, b) => (b.avg_ms || 0) - (a.avg_ms || 0))[0];
 
   root.innerHTML = `
-    <div class="log-stat-card"><div class="label">总调用</div><div class="value">${stats.total}</div></div>
-    <div class="log-stat-card success"><div class="label">成功</div><div class="value">${stats.success || 0}</div><div class="muted" style="font-size:12px;margin-top:4px">成功率 ${rate}</div></div>
-    <div class="log-stat-card failed"><div class="label">失败 / 拒绝</div><div class="value">${stats.failed || 0}</div></div>
+    <div class="log-stat-card"><div class="label">总调用</div><div class="value">${stats.total}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${stats.unique_callers || 0} 位调用者 · ${stats.unique_tools || 0} 种工具</div></div>
+    <div class="log-stat-card success"><div class="label">成功</div><div class="value">${stats.success || 0}</div>
+      <div class="log-kpi-bar"><i style="width:${rate != null ? rate.toFixed(1) : 0}%;background:#059669"></i></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">成功率 ${rateText}</div></div>
+    <div class="log-stat-card failed"><div class="label">失败 / 拒绝</div><div class="value">${stats.failed || 0}</div>
+      <div class="log-kpi-bar"><i style="width:${rate != null ? (100 - rate).toFixed(1) : 0}%;background:#dc2626"></i></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">失败率 ${failRate}</div></div>
     <div class="log-stat-card credits"><div class="label">Upstream Credits</div><div class="value" style="color:#d97706">${totalUpstream.toLocaleString()}</div></div>
     <div class="log-stat-card credits"><div class="label">Gateway Points</div><div class="value" style="color:#16a34a">${totalGw.toLocaleString()}</div></div>
-    <div class="log-stat-card avg"><div class="label">平均耗时</div><div class="value">${stats.avg_ms != null ? stats.avg_ms + ' ms' : '—'}</div></div>
+    <div class="log-stat-card avg"><div class="label">平均耗时</div><div class="value">${stats.avg_ms != null ? stats.avg_ms + ' ms' : '—'}</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${slowest ? `最慢 ${escapeHtml(logLabel(slowest.upstream))} ${Number(slowest.avg_ms || 0).toLocaleString()} ms` : '无上游耗时数据'}</div></div>
   `;
 
-  // 独立横列：上游汇总 + 热门工具 + 调用者
-  const prevDetail = document.querySelector('.log-stats-detail');
-  if (prevDetail) prevDetail.remove();
-  const detail = document.createElement('div');
-  detail.className = 'log-stats-detail';
-  detail.innerHTML = `
-    <div class="detail-col">
-      <div class="detail-head">📦 上游分布 <span class="muted">（${ups.length} 个）</span></div>
-      <div class="chip-row">${upHtml}</div>
-    </div>
-    <div class="detail-col">
-      <div class="detail-head">🔥 热门工具 <span class="muted">（调用 ${stats.unique_tools || 0} 种）</span></div>
-      <div class="chip-row">${toolChips}</div>
-    </div>
-    <div class="detail-col">
-      <div class="detail-head">👤 调用者 <span class="muted">（${stats.unique_callers || 0} 人）</span></div>
-      <div class="chip-row">${callerChips}</div>
-    </div>
-  `;
-  root.after(detail);
+  // 清掉旧的可视化节点（避免重复渲染时叠加）
+  for (const sel of ['.log-stats-detail', '.log-charts', '.log-analysis']) {
+    const old = document.querySelector(sel);
+    if (old) old.remove();
+  }
 
-  // 图表区域（两个独立 .card 包裹，和其他卡片风格统一）
-  const prevCharts = document.querySelector('.log-charts');
-  if (prevCharts) prevCharts.remove();
+  // 图表区：趋势（成功/失败堆叠 + 成功率折线）+ Top 工具（按上游着色 / 指标可切换）
   const charts = document.createElement('div');
   charts.className = 'log-charts';
   charts.innerHTML = `
     <div class="log-chart-card">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-        <div class="detail-head" style="margin:0;font-size:14px">📈 用量趋势</div>
+        <div class="detail-head" style="margin:0;font-size:14px">📈 用量与失败趋势 <span class="muted" style="font-weight:400">（堆叠柱=成功/失败，折线=成功率）</span></div>
         <div class="log-chart-toggle">
           <button class="btn small ${logState.granularity === 'day' ? '' : 'ghost'}" data-grain="day">按天</button>
           <button class="btn small ${logState.granularity === 'hour' ? '' : 'ghost'}" data-grain="hour">按小时</button>
         </div>
       </div>
-      <div style="position:relative;height:200px"><canvas id="chart-trend"></canvas></div>
+      <div style="position:relative;height:220px"><canvas id="chart-trend"></canvas></div>
     </div>
     <div class="log-chart-card">
-      <div class="detail-head" style="font-size:14px;margin-bottom:8px">🛠️ Top 工具消耗对比 <span class="muted">（gateway vs upstream）</span></div>
-      <div style="position:relative;height:160px"><canvas id="chart-tools"></canvas></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <div class="detail-head" style="margin:0;font-size:14px">🛠️ Top 工具 <span class="muted" style="font-weight:400">（按上游着色，失败红色堆叠）</span></div>
+        <div class="log-chart-toggle">
+          <button class="btn small ${logState.toolMetric === 'calls' ? '' : 'ghost'}" data-metric="calls">调用次数</button>
+          <button class="btn small ${logState.toolMetric === 'points' ? '' : 'ghost'}" data-metric="points">Gateway Points</button>
+          <button class="btn small ${logState.toolMetric === 'credits' ? '' : 'ghost'}" data-metric="credits">Credits</button>
+        </div>
+      </div>
+      <div style="position:relative;height:220px">
+        <canvas id="chart-tools"></canvas>
+        <div id="chart-tools-empty" class="log-chart-empty muted hidden"></div>
+      </div>
     </div>
   `;
-  detail.after(charts);
+  root.after(charts);
 
-  // granularity toggle 事件绑定
-  charts.querySelectorAll('.log-chart-toggle button').forEach((btn) => {
+  // 分析区：上游健康度表 + 失败诊断 / 调用者分布
+  const analysis = document.createElement('div');
+  analysis.className = 'log-analysis';
+  analysis.innerHTML = renderUpstreamHealth(ups) + `<div class="log-analysis-grid">${renderFailurePanel(stats)}${renderCallerPanel(stats)}</div>`;
+  charts.after(analysis);
+
+  // 粒度切换 / Top 工具指标切换
+  charts.querySelectorAll('.log-chart-toggle button[data-grain]').forEach((btn) => {
+    btn.addEventListener('click', () => { logState.granularity = btn.dataset.grain; loadLogs().catch((e) => toast(e.message)); });
+  });
+  charts.querySelectorAll('.log-chart-toggle button[data-metric]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      logState.granularity = btn.dataset.grain;
-      loadLogs();
+      logState.toolMetric = btn.dataset.metric;
+      charts.querySelectorAll('button[data-metric]').forEach((b) => b.classList.toggle('ghost', b.dataset.metric !== logState.toolMetric));
+      renderToolBarChart(stats.top_tools || []);
     });
+  });
+  // 下钻：上游行 / 失败工具 / 高频错误 / 调用者
+  analysis.querySelectorAll('.log-up-row').forEach((tr) => {
+    tr.addEventListener('click', () => drillLogs({ upstream: tr.dataset.upstream }));
+  });
+  analysis.querySelectorAll('.fail-row[data-tool]').forEach((el) => {
+    el.addEventListener('click', () => drillLogs({ q: el.dataset.tool, upstream: el.dataset.upstream || '', success: '0' }));
+  });
+  analysis.querySelectorAll('.fail-row[data-error]').forEach((el) => {
+    el.addEventListener('click', () => drillLogs({ q: (el.dataset.error || '').slice(0, 40), success: '0' }));
+  });
+  analysis.querySelectorAll('.caller-row').forEach((el) => {
+    el.addEventListener('click', () => drillLogs({ caller: el.dataset.caller }));
   });
 
   // 渲染图表
   renderTrendChart(trend || []);
-  renderToolBarChart(topTools);
+  renderToolBarChart(stats.top_tools || []);
 }
 
-/** 趋势折线图 */
+/** 上游健康度表：调用量 / 成功率 / 平均耗时（条形可视化），点击行按上游筛选 */
+function renderUpstreamHealth(ups) {
+  if (!ups.length) {
+    return `<div class="log-panel"><div class="log-panel-head">📦 上游健康度</div><div class="muted" style="font-size:12px">所选范围暂无调用</div></div>`;
+  }
+  const maxAvg = Math.max(1, ...ups.map((u) => Number(u.avg_ms) || 0));
+  const maxCount = Math.max(1, ...ups.map((u) => Number(u.count) || 0));
+  const rows = ups.map((u) => {
+    const count = Number(u.count) || 0;
+    const success = Number(u.success) || 0;
+    const failed = Number(u.failed) || 0;
+    const avg = Number(u.avg_ms) || 0;
+    const rate = count > 0 ? (success / count) * 100 : 0;
+    const rateColor = rate >= 95 ? '#059669' : rate >= 80 ? '#d97706' : '#dc2626';
+    const slow = avg >= 3000;
+    const clickable = !!(u.upstream && String(u.upstream).trim());
+    return `<tr class="${clickable ? 'log-up-row' : ''}"${clickable ? ` data-upstream="${escapeHtml(u.upstream)}" title="点击按 ${escapeHtml(u.upstream)} 筛选下方记录"` : ''}>
+      <td><span class="up-dot" style="background:${logColorOf(u.upstream)}"></span>${escapeHtml(logLabel(u.upstream))}</td>
+      <td><div class="log-cell-strong">${count.toLocaleString()}</div><div class="share-bar"><i style="width:${Math.min(100, (count / maxCount) * 100).toFixed(1)}%;background:${logColorOf(u.upstream)}"></i></div></td>
+      <td><div class="log-cell-strong" style="color:${rateColor}">${rate.toFixed(1)}%</div><div class="share-bar"><i style="width:${rate.toFixed(1)}%;background:${rateColor}"></i></div><div class="muted" style="font-size:11px">成功 ${success.toLocaleString()} / 失败 <span style="color:#dc2626">${failed.toLocaleString()}</span></div></td>
+      <td><div class="log-cell-strong"${slow ? ' style="color:#dc2626"' : ''}>${avg.toLocaleString()} ms${slow ? ' ⚠' : ''}</div><div class="share-bar"><i style="width:${Math.min(100, (avg / maxAvg) * 100).toFixed(1)}%;background:${slow ? '#dc2626' : '#2563eb'}"></i></div></td>
+      <td>${Number(u.credits) > 0 ? Number(u.credits).toLocaleString() : '<span class="muted">—</span>'}</td>
+      <td>${Number(u.gateway_points) > 0 ? Number(u.gateway_points).toLocaleString() : '<span class="muted">—</span>'}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="log-panel">
+    <div class="log-panel-head">📦 上游健康度 <span class="muted" style="font-weight:400">（${ups.length} 个来源 · 点击行按上游筛选 · 平均耗时 ≥3s 标红）</span></div>
+    <div class="table-wrap">
+      <table class="log-up-table">
+        <thead><tr>
+          <th style="width:150px">上游</th><th style="width:130px">调用量</th><th style="width:180px">成功率</th>
+          <th style="width:170px">平均耗时</th><th style="width:90px">Credits</th><th style="width:90px">自建分</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+/** 失败诊断：失败最多的工具 + 高频错误消息，点击下钻到失败记录 */
+function renderFailurePanel(stats) {
+  const ft = stats.failed_tools || [];
+  const et = stats.error_top || [];
+  const failed = Number(stats.failed) || 0;
+  const ftHtml = ft.length ? ft.map((t) => {
+    const pct = t.total_count > 0 ? ((t.failed_count / t.total_count) * 100).toFixed(1) : '0.0';
+    return `<div class="fail-row" data-tool="${escapeHtml(t.tool_name)}" data-upstream="${escapeHtml(t.upstream || '')}" title="点击查看该工具的失败记录">
+      <span class="up-dot" style="background:${logColorOf(t.upstream)}"></span>
+      <code class="fail-tool">${escapeHtml(t.tool_name)}</code>
+      <span class="muted">${t.failed_count}/${t.total_count} 次 · 失败率 ${pct}%</span>
+      <b class="fail-count">${t.failed_count}</b>
+    </div>`;
+  }).join('') : '<div class="muted" style="font-size:12px">所选范围无失败调用</div>';
+  const etHtml = et.length ? et.map((e) => `<div class="fail-row" data-error="${escapeHtml(e.error)}" title="${escapeHtml(e.error)}（点击下钻）">
+      <span class="fail-err">${escapeHtml(e.error)}</span>
+      <b class="fail-count">${e.count}</b>
+    </div>`).join('') : '<div class="muted" style="font-size:12px">无可用错误信息</div>';
+  return `<div class="log-panel">
+    <div class="log-panel-head">🧭 失败诊断 <span class="muted" style="font-weight:400">（共 ${failed.toLocaleString()} 次失败 · 点击条目下钻）</span></div>
+    <div class="fail-sub">失败最多的工具</div>
+    ${ftHtml}
+    <div class="fail-sub">高频错误</div>
+    ${etHtml}
+  </div>`;
+}
+
+/** 调用者分布：全员横条排行，条内按上游堆叠，点击按调用者筛选 */
+function renderCallerPanel(stats) {
+  const callers = stats.top_callers || [];
+  const total = Number(stats.total) || 0;
+  const maxCount = Math.max(1, ...callers.map((c) => Number(c.count) || 0));
+  const rows = callers.length ? callers.map((c) => {
+    const count = Number(c.count) || 0;
+    const segs = (c.upstream_breakdown || []).map((b) => {
+      const pct = count > 0 ? (b.count / count) * 100 : 0;
+      return `<i style="width:${pct.toFixed(1)}%;background:${logColorOf(b.upstream)}" title="${escapeHtml(logLabel(b.upstream))}：${b.count} 次${b.credits ? ` / ${b.credits} credits` : ''}${b.gateway_points ? ` / ${b.gateway_points} gw` : ''}"></i>`;
+    }).join('');
+    const share = total > 0 ? ((count / total) * 100).toFixed(1) : '0.0';
+    return `<div class="caller-row" data-caller="${escapeHtml(c.caller)}" title="点击按 ${escapeHtml(c.caller)} 筛选下方记录">
+      <div class="caller-row-head">
+        <b>${escapeHtml(c.caller)}</b>
+        <span class="muted">${count.toLocaleString()} 次 · 占 ${share}%</span>
+        <span class="spacer"></span>
+        <span class="muted">${c.credits ? `${Number(c.credits).toLocaleString()} cr · ` : ''}均 ${Number(c.avg_ms || 0).toLocaleString()} ms</span>
+      </div>
+      <div class="caller-bar" style="width:${Math.max(4, (count / maxCount) * 100).toFixed(1)}%">${segs}</div>
+    </div>`;
+  }).join('') : '<div class="muted" style="font-size:12px">暂无调用者数据</div>';
+  return `<div class="log-panel">
+    <div class="log-panel-head">👤 调用者分布 <span class="muted" style="font-weight:400">（${callers.length} 人 · 条内按上游堆叠 · 点击筛选）</span></div>
+    <div class="caller-list">${rows}</div>
+  </div>`;
+}
+
+/** 趋势图：成功/失败堆叠柱 + 成功率折线 */
 function renderTrendChart(buckets) {
   const canvas = $('#chart-trend');
   if (!canvas) return;
@@ -1282,13 +1414,13 @@ function renderTrendChart(buckets) {
 
   const labels = buckets.map((b) => b.bucket);
   chartInstances.trend = new Chart(canvas, {
-    type: 'line',
+    type: 'bar',
     data: {
       labels,
       datasets: [
-        { label: '调用量', data: buckets.map((b) => b.calls), borderColor: '#2563eb', backgroundColor: 'rgba(37,99,235,0.08)', yAxisID: 'y', tension: 0.3, fill: true, pointRadius: 0 },
-        { label: 'Gateway Points', data: buckets.map((b) => b.gateway_points), borderColor: '#16a34a', backgroundColor: 'rgba(22,163,74,0.08)', yAxisID: 'y1', tension: 0.3, pointRadius: 0 },
-        { label: 'Upstream Credits', data: buckets.map((b) => b.upstream_credits), borderColor: '#d97706', backgroundColor: 'rgba(217,119,6,0.08)', yAxisID: 'y1', tension: 0.3, pointRadius: 0, borderDash: [4, 4] },
+        { type: 'bar', label: '成功', data: buckets.map((b) => b.success), backgroundColor: 'rgba(37,99,235,0.72)', stack: 'calls', yAxisID: 'y', borderRadius: 2 },
+        { type: 'bar', label: '失败', data: buckets.map((b) => b.failed), backgroundColor: 'rgba(220,38,38,0.82)', stack: 'calls', yAxisID: 'y', borderRadius: 2 },
+        { type: 'line', label: '成功率 %', data: buckets.map((b) => (b.calls > 0 ? Number(((b.success / b.calls) * 100).toFixed(1)) : null)), borderColor: '#059669', backgroundColor: 'rgba(5,150,105,0.08)', yAxisID: 'y1', borderWidth: 2, tension: 0.3, pointRadius: 0, pointHoverRadius: 3, spanGaps: true, fill: false },
       ],
     },
     options: {
@@ -1296,50 +1428,110 @@ function renderTrendChart(buckets) {
       maintainAspectRatio: false,
       animation: false,
       interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { position: 'top', align: 'end', labels: { boxWidth: 10, font: { size: 11 }, padding: 12 } } },
+      plugins: {
+        legend: { position: 'top', align: 'end', labels: { boxWidth: 10, font: { size: 11 }, padding: 12 } },
+        tooltip: {
+          callbacks: {
+            afterBody: (items) => {
+              const b = buckets[items[0].dataIndex];
+              if (!b) return '';
+              return [`Gateway Points: ${Number(b.gateway_points || 0).toLocaleString()}`, `Upstream Credits: ${Number(b.upstream_credits || 0).toLocaleString()}`];
+            },
+          },
+        },
+      },
       scales: {
-        y: { type: 'linear', position: 'left', title: { display: true, text: '调用量', font: { size: 10 } }, grid: { color: 'rgba(0,0,0,0.04)' }, ticks: { font: { size: 10 } } },
-        y1: { type: 'linear', position: 'right', title: { display: true, text: 'Points', font: { size: 10 } }, grid: { drawOnChartArea: false }, ticks: { font: { size: 10 } } },
-        x: { ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10, font: { size: 10 } }, grid: { display: false } },
+        x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10, font: { size: 10 } }, grid: { display: false } },
+        y: { stacked: true, beginAtZero: true, position: 'left', title: { display: true, text: '调用量', font: { size: 10 } }, grid: { color: 'rgba(0,0,0,0.04)' }, ticks: { font: { size: 10 }, precision: 0 } },
+        y1: { beginAtZero: true, max: 100, position: 'right', title: { display: true, text: '成功率 %', font: { size: 10 } }, grid: { drawOnChartArea: false }, ticks: { font: { size: 10 }, callback: (v) => v + '%' } },
       },
     },
   });
 }
 
-/** Top 工具消耗对比柱状图（gateway_points vs upstream_credits） */
+/** Top 工具图：横向条，按上游着色；调用次数模式失败红色堆叠；支持 调用/Points/Credits 指标切换 */
 function renderToolBarChart(topTools) {
   const canvas = $('#chart-tools');
+  const empty = $('#chart-tools-empty');
   if (!canvas) return;
   if (chartInstances.tools) { chartInstances.tools.destroy(); chartInstances.tools = null; }
 
-  if (!topTools.length || !window.Chart) {
-    if (!window.Chart) {
-      canvas.parentElement.innerHTML = '<div class="muted" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">Chart.js 加载中…</div>';
-    } else {
-      canvas.parentElement.innerHTML = '<div class="muted" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">无工具调用数据</div>';
-    }
+  if (!window.Chart) {
+    if (empty) { empty.textContent = 'Chart.js 加载中…'; empty.classList.remove('hidden'); }
+    return;
+  }
+  if (!topTools.length) {
+    if (empty) { empty.textContent = '无工具调用数据'; empty.classList.remove('hidden'); }
     return;
   }
 
+  const metric = logState.toolMetric || 'calls';
+  const field = metric === 'points' ? 'gateway_points' : metric === 'credits' ? 'credits' : 'count';
+  if (metric !== 'calls' && topTools.every((t) => !(Number(t[field]) > 0))) {
+    if (empty) {
+      empty.textContent = metric === 'credits' ? '所选范围 Top 工具无 Credits 消耗（该上游不按 Credits 计费）' : '所选范围 Top 工具无 Gateway Points 消耗';
+      empty.classList.remove('hidden');
+    }
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+
   const names = topTools.map((t) => (t.tool_name.length > 22 ? t.tool_name.slice(0, 22) + '…' : t.tool_name));
+  const ups = [...new Set(topTools.map((t) => t.upstream || ''))];
+  let datasets;
+  if (metric === 'calls') {
+    datasets = ups.map((u) => ({
+      label: logLabel(u),
+      data: topTools.map((t) => ((t.upstream || '') === u ? Math.max(0, (t.count || 0) - (t.failed_count || 0)) : 0)),
+      backgroundColor: logColorOf(u),
+      stack: 'tools',
+      borderRadius: 3,
+    }));
+    datasets.push({
+      label: '失败',
+      data: topTools.map((t) => t.failed_count || 0),
+      backgroundColor: '#dc2626',
+      stack: 'tools',
+      borderRadius: 3,
+    });
+  } else {
+    datasets = ups.map((u) => ({
+      label: logLabel(u),
+      data: topTools.map((t) => ((t.upstream || '') === u ? Number(t[field]) || 0 : 0)),
+      backgroundColor: logColorOf(u),
+      borderRadius: 3,
+    }));
+  }
+
   chartInstances.tools = new Chart(canvas, {
     type: 'bar',
-    data: {
-      labels: names,
-      datasets: [
-        { label: 'Gateway Points', data: topTools.map((t) => t.gateway_points), backgroundColor: '#16a34a', borderRadius: 3 },
-        { label: 'Upstream Credits', data: topTools.map((t) => t.credits), backgroundColor: '#d97706', borderRadius: 3 },
-      ],
-    },
+    data: { labels: names, datasets },
     options: {
       indexAxis: 'y',
       responsive: true,
       maintainAspectRatio: false,
       animation: false,
-      plugins: { legend: { position: 'top', align: 'end', labels: { boxWidth: 10, font: { size: 11 }, padding: 12 } } },
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { position: 'top', align: 'end', labels: { boxWidth: 10, font: { size: 11 }, padding: 12 } },
+        tooltip: {
+          callbacks: {
+            title: (items) => topTools[items[0].dataIndex]?.tool_name || '',
+            afterBody: (items) => {
+              const t = topTools[items[0].dataIndex];
+              if (!t) return '';
+              const rate = t.count > 0 ? ((t.failed_count / t.count) * 100).toFixed(1) : '0.0';
+              const lines = [`调用 ${t.count} 次 · 失败 ${t.failed_count || 0} 次（${rate}%）`];
+              if (t.credits) lines.push(`Credits: ${Number(t.credits).toLocaleString()}`);
+              if (t.gateway_points) lines.push(`Gateway Points: ${Number(t.gateway_points).toLocaleString()}`);
+              return lines;
+            },
+          },
+        },
+      },
       scales: {
-        x: { beginAtZero: true, grid: { color: 'rgba(0,0,0,0.04)' }, ticks: { font: { size: 10 } } },
-        y: { grid: { display: false }, ticks: { font: { size: 10 } } },
+        x: { stacked: metric === 'calls', beginAtZero: true, grid: { color: 'rgba(0,0,0,0.04)' }, ticks: { font: { size: 10 }, precision: 0 } },
+        y: { stacked: metric === 'calls', grid: { display: false }, ticks: { font: { size: 10 } } },
       },
     },
   });

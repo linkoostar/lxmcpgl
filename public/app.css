@@ -246,6 +246,43 @@ td .desc { color: var(--muted); font-size: 12px; display: block;
 .log-stats-detail .chip.caller { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
 .log-stats-detail .chip.caller b { color: #1e40af; }
 
+/* 调用统计：KPI 进度条 + 分析面板 */
+.log-kpi-bar { height: 4px; border-radius: 2px; background: #f1f5f9; overflow: hidden; margin-top: 6px; }
+.log-kpi-bar i { display: block; height: 100%; border-radius: 2px; }
+.log-chart-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; }
+.log-analysis { margin-bottom: 16px; }
+.log-panel {
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; margin-bottom: 16px; min-width: 0;
+}
+.log-panel-head { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+.log-panel-head .muted { font-size: 12px; }
+.log-analysis-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+.log-analysis-grid .log-panel { margin-bottom: 0; }
+.log-up-table th, .log-up-table td { padding: 8px 10px; font-size: 12px; vertical-align: middle; }
+.log-up-table td .share-bar { width: 96px; }
+.log-up-row { cursor: pointer; }
+.log-up-row:hover { background: #eff6ff; }
+.log-cell-strong { font-weight: 600; font-size: 12px; }
+.fail-sub { font-size: 11px; color: var(--muted); margin: 10px 0 4px; }
+.log-panel-head + .fail-sub { margin-top: 0; }
+.fail-row {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  border-radius: 6px; font-size: 12px; cursor: pointer; min-width: 0;
+}
+.fail-row:hover { background: #fef2f2; }
+.fail-row code { font-size: 12px; }
+.fail-tool { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+.fail-err { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b91c1c; }
+.fail-count { color: #dc2626; margin-left: auto; flex-shrink: 0; }
+.caller-list { max-height: 360px; overflow: auto; }
+.caller-row { padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.caller-row:hover { background: #eff6ff; }
+.caller-row-head { display: flex; align-items: baseline; gap: 6px; font-size: 12px; margin-bottom: 4px; }
+.caller-row-head .muted { white-space: nowrap; }
+.caller-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: #f1f5f9; }
+.caller-bar i { display: block; height: 100%; }
+
 /* ---------- 费用分摊（月度对账） ---------- */
 .billing-total-row { font-weight: 700; background: #f8fafc; }
 .billing-total-row td { border-top: 2px solid var(--border); }
