@@ -8,11 +8,17 @@
 
 export class UpstreamError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** 上游原始响应体（可选，供上层解析业务错误码，如 HTTP 422 + {"code":102,...}） */
+  body?: string;
+  constructor(status: number, message: string, body?: string) {
     super(message);
     this.status = status;
+    this.body = body;
   }
 }
+
+/** 诊断日志开关：默认关闭，仅 GW_DIAG=1 时打印上游原始响应结构 */
+const GW_DIAG = process.env.GW_DIAG === '1' || process.env.GW_DIAG === 'true';
 
 interface JsonRpcResponse {
   result?: any;
@@ -85,20 +91,24 @@ export class UpstreamClient {
   }
 
   private async readResponse(res: Response, text: string, id: number): Promise<JsonRpcResponse | null> {
-    if (!res.ok) throw new UpstreamError(res.status, `HTTP ${res.status}: ${text.slice(0, 300)}`);
+    if (!res.ok) throw new UpstreamError(res.status, `HTTP ${res.status}: ${text.slice(0, 300)}`, text);
     const ct = res.headers.get('content-type') || '';
-    try {
-      console.log('[gw-diag] upstream HTTP ct=' + (ct || '(empty)') + ' text.length=' + text.length + ' id=' + id);
-    } catch { /* ignore */ }
+    if (GW_DIAG) {
+      try {
+        console.log('[gw-diag] upstream HTTP ct=' + (ct || '(empty)') + ' text.length=' + text.length + ' id=' + id);
+      } catch { /* ignore */ }
+    }
 
     if (ct.includes('text/event-stream')) {
       const msgs = this.parseSse(text);
-      try {
-        const ids = msgs.map((m) => String(m?.id ?? 'null'));
-        console.log('[gw-diag] upstream SSE events=' + msgs.length + ' ids=[' + ids.join(',') + '] 找匹配 id=' + id);
-      } catch { /* ignore */ }
+      if (GW_DIAG) {
+        try {
+          const ids = msgs.map((m) => String(m?.id ?? 'null'));
+          console.log('[gw-diag] upstream SSE events=' + msgs.length + ' ids=[' + ids.join(',') + '] 找匹配 id=' + id);
+        } catch { /* ignore */ }
+      }
       const matched = msgs.find((m) => m && m.id === id);
-      if (!matched && msgs.length > 0) {
+      if (GW_DIAG && !matched && msgs.length > 0) {
         try {
           msgs.forEach((m, i) => {
             const head = JSON.stringify(m).slice(0, 200);
@@ -112,7 +122,7 @@ export class UpstreamClient {
     try {
       return JSON.parse(text);
     } catch {
-      throw new UpstreamError(res.status, `响应解析失败: ${text.slice(0, 300)}`);
+      throw new UpstreamError(res.status, `响应解析失败: ${text.slice(0, 300)}`, text);
     }
   }
 
@@ -159,6 +169,10 @@ export class UpstreamClient {
   /** 确保 initialize 完成（并发安全） */
   async ensureInit(): Promise<void> {
     if (this.initialized) return;
+    if (this.reinitPromise) {
+      await this.reinitPromise;
+      return;
+    }
     this.initPromise ??= this.initialize().catch((e) => {
       this.initialized = false;
       throw e;
@@ -171,19 +185,59 @@ export class UpstreamClient {
   }
 
   private isSessionError(resp: JsonRpcResponse | null, err?: unknown): boolean {
-    const msg = String(resp?.error?.message ?? '') + (err instanceof Error ? ' ' + err.message : '');
+    const msg =
+      String(resp?.error?.message ?? '') +
+      (err instanceof Error ? ' ' + err.message : '') +
+      (err instanceof UpstreamError && err.body ? ' ' + err.body : '');
     const code = resp?.error?.code;
     return /session/i.test(msg) || code === -32001 || (err instanceof UpstreamError && err.status === 404);
   }
 
-  /** 带 session 失效自动重试的 RPC */
+  /** 重连 single-flight：并发请求同时遇到 session 失效时只重建一次 session */
+  private reinitPromise: Promise<void> | null = null;
+  private async reconnect(brokenSessionId: string | null): Promise<void> {
+    // 别的请求已完成重连（session 已换成新的）→ 直接用新 session，不要重复 initialize
+    if (this.initialized && this.sessionId && this.sessionId !== brokenSessionId) return;
+    if (this.reinitPromise) {
+      await this.reinitPromise;
+      return;
+    }
+    this.initialized = false;
+    this.sessionId = null;
+    this.initPromise = null;
+    this.reinitPromise = this.initialize()
+      .then(() => undefined)
+      .catch((e) => {
+        this.initialized = false;
+        throw e;
+      })
+      .finally(() => {
+        this.reinitPromise = null;
+      });
+    await this.reinitPromise;
+  }
+
+  /**
+   * 带 session 失效自动重试的 RPC。
+   * 同时处理两类 session 失效：
+   *  - JSON-RPC 返回的 session 错误（resp.error）
+   *  - HTTP 非 2xx 抛出的 UpstreamError（如 404 session not found）
+   */
   async rpc(method: string, params?: unknown, timeoutMs = 60000, signal?: AbortSignal): Promise<JsonRpcResponse | null> {
     await this.ensureInit();
-    let resp = await this.sendRpc(method, params, timeoutMs, signal);
+    const brokenSid = this.sessionId;
+    let resp: JsonRpcResponse | null;
+    try {
+      resp = await this.sendRpc(method, params, timeoutMs, signal);
+    } catch (e) {
+      if (this.isSessionError(null, e)) {
+        await this.reconnect(brokenSid);
+        return await this.sendRpc(method, params, timeoutMs, signal);
+      }
+      throw e;
+    }
     if (resp?.error && this.isSessionError(resp)) {
-      this.initialized = false;
-      this.sessionId = null;
-      await this.ensureInit();
+      await this.reconnect(brokenSid);
       resp = await this.sendRpc(method, params, timeoutMs, signal);
     }
     return resp;

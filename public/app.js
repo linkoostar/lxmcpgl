@@ -542,15 +542,17 @@ $('#btn-add-user').addEventListener('click', async () => {
 
 const permState = {
   userId: null, mode: 'user', // mode: 'user' 或 'template'
-  allTools: true, toolIds: new Set(), allShops: true, shopIds: new Set(), shopsCache: null
+  allTools: true, toolKeys: new Set(), allShops: true, shopIds: new Set(), shopsCache: null
 };
+// 工具授权按 (upstream, tool_id) 精确标识，避免同名工具跨上游误授权
+const toolKeyOf = (t) => `${t.upstream || 'lingxing'}::${t.tool_id}`;
 
 function updatePermSummary() {
   const toolsCount = (permState.toolsCache || []).length;
   const shopsCount = (permState.shopsCache || []).length;
   const tTxt = permState.allTools
     ? `全部启用工具（${toolsCount ? `共 ${toolsCount} 个` : ''}）`
-    : `已选 ${permState.toolIds.size} 个工具`;
+    : `已选 ${permState.toolKeys.size} 个工具`;
   const sTxt = permState.allShops
     ? `全部店铺${shopsCount ? `（${shopsCount} 店）` : ''}`
     : `已选 ${permState.shopIds.size} 个店铺`;
@@ -568,7 +570,7 @@ async function openUserPerm(u) {
   document.getElementById('perm-upstream-section').style.display = '';
   permState.userId = u.id;
   permState.allTools = detail.all_tools;
-  permState.toolIds = new Set(detail.tool_ids);
+  permState.toolKeys = new Set(detail.tool_keys || []);
   permState.allShops = detail.all_shops;
   permState.shopIds = new Set(detail.shop_ids);
   $('#user-modal-title').textContent = `权限设置：${u.username}`;
@@ -597,7 +599,7 @@ async function openTemplateEditor() {
   document.getElementById('perm-upstream-section').style.display = 'none';
   permState.userId = null;
   permState.allTools = !!s.default_tools_all;
-  permState.toolIds = new Set(s.default_tools);
+  permState.toolKeys = new Set(s.default_tool_keys || []);
   permState.allShops = !!s.default_shops_all;
   permState.shopIds = new Set(s.default_shops);
   $('#user-modal-title').textContent = '默认权限模板（新建运营用户自动继承）';
@@ -632,14 +634,15 @@ function renderPermTools() {
     const chk = document.createElement('input');
     chk.type = 'checkbox';
     chk.style.width = 'auto';
-    chk.checked = permState.toolIds.has(t.tool_id);
+    const key = toolKeyOf(t);
+    chk.checked = permState.toolKeys.has(key);
     chk.addEventListener('change', () => {
-      if (chk.checked) permState.toolIds.add(t.tool_id);
-      else permState.toolIds.delete(t.tool_id);
+      if (chk.checked) permState.toolKeys.add(key);
+      else permState.toolKeys.delete(key);
     });
     const text = document.createElement('span');
     text.className = 'text';
-    text.textContent = `${t.tool_id}（${t.name || ''}）`;
+    text.textContent = `${t.upstream ? `[${t.upstream}] ` : ''}${t.tool_id}（${t.name || ''}）`;
     label.append(chk, text);
     list.appendChild(label);
   }
@@ -702,19 +705,19 @@ document.querySelectorAll('input[name="perm-shops"]').forEach((r) =>
 $('#perm-tool-search').addEventListener('input', renderPermTools);
 $('#perm-shop-search')?.addEventListener('input', renderPermShops);
 $('#perm-tool-all').addEventListener('click', () => {
-  (permState.toolsCache || []).forEach((t) => permState.toolIds.add(t.tool_id));
+  (permState.toolsCache || []).forEach((t) => permState.toolKeys.add(toolKeyOf(t)));
   renderPermTools();
 });
 $('#perm-tool-none').addEventListener('click', () => {
-  permState.toolIds.clear();
+  permState.toolKeys.clear();
   renderPermTools();
 });
 $('#perm-tool-read').addEventListener('click', () => {
-  (permState.toolsCache || []).filter((t) => t.tool_type === 'read').forEach((t) => permState.toolIds.add(t.tool_id));
+  (permState.toolsCache || []).filter((t) => t.tool_type === 'read').forEach((t) => permState.toolKeys.add(toolKeyOf(t)));
   renderPermTools();
 });
 $('#perm-tool-write').addEventListener('click', () => {
-  (permState.toolsCache || []).filter((t) => t.tool_type === 'write').forEach((t) => permState.toolIds.add(t.tool_id));
+  (permState.toolsCache || []).filter((t) => t.tool_type === 'write').forEach((t) => permState.toolKeys.add(toolKeyOf(t)));
   renderPermTools();
 });
 $('#perm-shop-all').addEventListener('click', () => {
@@ -730,9 +733,10 @@ $('#user-mask').addEventListener('click', (e) => { if (e.target === $('#user-mas
 
 $('#user-modal-save').addEventListener('click', async () => {
   try {
+    const toolKeys = [...permState.toolKeys];
     const payload = {
       all_tools: document.querySelector('input[name="perm-tools"][value="all"]').checked,
-      tool_ids: [...permState.toolIds],
+      tool_keys: toolKeys,
       all_shops: document.querySelector('input[name="perm-shops"][value="all"]').checked,
       shop_ids: [...permState.shopIds],
       upstream: $('#perm-upstream').value.trim(),
@@ -743,7 +747,8 @@ $('#user-modal-save').addEventListener('click', async () => {
         body: {
           default_tools_all: payload.all_tools,
           default_shops_all: payload.all_shops,
-          default_tools: payload.tool_ids,
+          default_tool_keys: toolKeys,
+          default_tools: [...new Set(toolKeys.map((k) => k.split('::').slice(1).join('::')))],
           default_shops: payload.shop_ids,
         },
       });

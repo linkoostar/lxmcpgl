@@ -1,4 +1,4 @@
-import { db, getSetting, setSetting, setSettingJSON, getReadToolIds, upsertTool, getUpstream, SHOP_PARAM_KEYS, type ToolRow } from './db.js';
+import { db, getSetting, setSetting, setSettingJSON, getReadToolIds, getReadToolKeys, getToolById, upsertTool, getUpstream, SHOP_PARAM_KEYS, type ToolRow } from './db.js';
 import { META_TOOLS, classifyByName } from './config.js';
 import { getUpstreamClient, type UpstreamClient } from './upstream.js';
 
@@ -85,9 +85,21 @@ export interface SyncResult {
   duration_ms: number;
 }
 
-let syncing = false;
+// ---------- 同步互斥（single-flight）----------
+// 所有同步入口（scheduled / syncTools / syncAllUpstreams / syncUpstreamById）共用同一把锁，
+// 避免并发同步重复打上游 help/search，或把新旧 schema 交错写库。
+let syncInFlight = false;
 export function isSyncing(): boolean {
-  return syncing;
+  return syncInFlight;
+}
+async function runExclusiveSync<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  if (syncInFlight) throw new Error(`已有同步任务在进行中（${label} 被拒绝）`);
+  syncInFlight = true;
+  try {
+    return await fn();
+  } finally {
+    syncInFlight = false;
+  }
 }
 
 // ---------- 响应结构自适应解析 ----------
@@ -299,11 +311,9 @@ async function fetchAllListedTools(client: UpstreamClient): Promise<{ tools: Map
 }
 
 export async function syncTools(): Promise<SyncResult> {
-  if (syncing) throw new Error('已有同步任务在进行中');
-  syncing = true;
-  const started = Date.now();
-  const errors: string[] = [];
-  try {
+  return runExclusiveSync('syncTools', async () => {
+    const started = Date.now();
+    const errors: string[] = [];
     const client = getUpstreamClient(getSetting('upstream_url'), getSetting('upstream_key'));
     const { tools, listed } = await fetchAllListedTools(client);
 
@@ -364,15 +374,14 @@ export async function syncTools(): Promise<SyncResult> {
         const readIds = getReadToolIds();
         if (readIds.length > 0) {
           setSettingJSON('default_tools', readIds);
+          setSettingJSON('default_tool_keys', getReadToolKeys());
           console.log(`[sync] 自动填充默认权限模板：${readIds.length} 个 read 工具`);
         }
       }
     }
 
     return result;
-  } finally {
-    syncing = false;
-  }
+  });
 }
 
 export function listTools(q: string, page: number, pageSize: number, toolType?: string, enabled?: number, upstream?: string, shopScope?: string): { total: number; items: Array<Record<string, unknown>> } {
@@ -465,33 +474,79 @@ export function batchSetEnabled(
   return 0;
 }
 
-/** 上游提示"工具参数定义已更新"时，重新拉取该工具 Schema 并入库 */
-export async function refreshToolSchema(client: UpstreamClient, toolId: string, upstream?: string): Promise<void> {
+export interface RefreshSchemaResult {
+  ok: boolean;
+  /** 失败原因（ok=false 时给出，供错误信封标注） */
+  reason?: string;
+  /** 成功写库后的 updated_at */
+  updated_at?: string;
+}
+
+/**
+ * 上游提示"工具参数定义已更新"时，重新拉取该工具 Schema 并入库。
+ * 返回明确的成败结果（不再静默吞掉失败）：网关只在刷新确实成功后才重试原调用，
+ * 刷新失败时由调用方把原因挂到 gateway_hint，避免拿旧 schema 盲目重试。
+ */
+export async function refreshToolSchema(client: UpstreamClient, toolId: string, upstream?: string): Promise<RefreshSchemaResult> {
+  const label = `${upstream ? upstream + '/' : ''}${toolId}`;
   try {
     const resp = await client.callTool('search', { toolId });
-    if (resp?.error) return;
-    const schema = extractSchema(unwrapCallResult(resp));
+    if (resp?.error) {
+      const reason = `上游返回 JSON-RPC error: ${String(resp.error.message ?? '').slice(0, 150)}`;
+      console.warn(`[sync] 刷新 Schema 失败（${reason}）: ${label}`);
+      return { ok: false, reason };
+    }
+    const payload = unwrapCallResult(resp);
+    const schema = extractSchema(payload);
     if (!schema || !schemaHasFields(schema)) {
-      console.warn(`[sync] 刷新 Schema 跳过（上游未返回有效参数定义）: ${upstream ? upstream + '/' : ''}${toolId}`);
-      return;
+      // 领星 HTTP 200 包装的业务错误会走这里（resp.error 为空，但 payload 里是失败码/空 schema）
+      // 双层响应的真实原因通常在内层 data（外层常是 code=1 msg=操作成功），外层/内层都带上
+      let detail = '';
+      if (payload && typeof payload === 'object') {
+        const outer = payload as Record<string, any>;
+        const inner = outer.data && typeof outer.data === 'object' && !Array.isArray(outer.data) ? (outer.data as Record<string, any>) : null;
+        const layers: string[] = [];
+        const addLayer = (name: string, o: Record<string, any> | null) => {
+          if (!o) return;
+          const code = o.code;
+          const msg = o.msg ?? o.message ?? o.reason;
+          if (code === undefined && msg === undefined) return;
+          layers.push(`${name} code=${String(code)} msg=${String(msg ?? '').slice(0, 100)}`);
+        };
+        addLayer('内层', inner);
+        addLayer('外层', outer);
+        if (layers.length > 0) detail = `（${layers.join('；')}）`;
+      }
+      const reason = `上游未返回有效参数定义${detail}`;
+      console.warn(`[sync] 刷新 Schema 失败（${reason}）: ${label}`);
+      return { ok: false, reason };
     }
-    if (upstream) {
-      db.prepare('UPDATE tools SET input_schema = ?, updated_at = ? WHERE upstream = ? AND tool_id = ?').run(
-        JSON.stringify(schema),
-        new Date().toISOString(),
-        upstream,
-        toolId
-      );
-    } else {
-      db.prepare('UPDATE tools SET input_schema = ?, updated_at = ? WHERE tool_id = ?').run(
-        JSON.stringify(schema),
-        new Date().toISOString(),
-        toolId
-      );
+    // 走 upsertTool 而不是裸 UPDATE：同步更新 schema_hash，schema 真变时把已审核的 shop_scope 退回 unreviewed
+    const existing = getToolById(toolId, upstream);
+    if (!existing) {
+      const reason = '工具记录不存在，无法回写 schema';
+      console.warn(`[sync] 刷新 Schema 失败（${reason}）: ${label}`);
+      return { ok: false, reason };
     }
-    console.log(`[sync] 已刷新工具 Schema: ${upstream ? upstream + '/' : ''}${toolId}`);
+    const resolvedUpstream = upstream ?? existing.upstream ?? 'lingxing';
+    upsertTool({
+      tool_id: existing.tool_id,
+      exposed_name: existing.exposed_name ?? sanitizeToolName(existing.tool_id),
+      name: existing.name,
+      description: existing.description,
+      input_schema: JSON.stringify(schema),
+      raw: existing.raw,
+      tool_type: existing.tool_type ?? 'read',
+      upstream: resolvedUpstream,
+    });
+    const fresh = getToolById(toolId, resolvedUpstream);
+    const now = fresh?.updated_at ?? new Date().toISOString();
+    console.log(`[sync] 已刷新工具 Schema（schema_hash/shop_scope 已同步）: ${label}`);
+    return { ok: true, updated_at: now };
   } catch (e: any) {
-    console.warn(`[sync] 刷新 Schema 失败 ${toolId}: ${String(e?.message || e).slice(0, 150)}`);
+    const reason = String(e?.message || e).slice(0, 150);
+    console.warn(`[sync] 刷新 Schema 失败 ${label}: ${reason}`);
+    return { ok: false, reason };
   }
 }
 
@@ -501,6 +556,7 @@ export async function refreshToolSchema(client: UpstreamClient, toolId: string, 
 
 /** 同步所有 active 的 upstream，返回 { upstream: SyncResult } */
 export async function syncAllUpstreams(): Promise<any> {
+  return runExclusiveSync('syncAllUpstreams', async () => {
   const upstreams = db
     .prepare('SELECT * FROM upstreams WHERE active = 1')
     .all() as Array<{ id: string; name: string; url: string; api_key: string; adapter: string; sync_strategy: string }>;
@@ -531,6 +587,7 @@ export async function syncAllUpstreams(): Promise<any> {
       const readIds = getReadToolIds();
       if (readIds.length > 0) {
         setSettingJSON('default_tools', readIds);
+        setSettingJSON('default_tool_keys', getReadToolKeys());
       }
     }
   }
@@ -553,24 +610,27 @@ export async function syncAllUpstreams(): Promise<any> {
     failed: allFailed,
     duration_ms: allDuration,
   };
+  });
 }
 
 async function syncOneUpstream(up: { id: string; name: string; url: string; api_key: string; adapter: string; sync_strategy: string }): Promise<SyncResult> {
   const started = Date.now();
   const errors: string[] = [];
 
+  let result: SyncResult;
   if (up.adapter === 'lingxing-meta') {
     // 领星专用：help 分页 + search 轮询拉 schema
-    return await syncLingxingMeta(up);
-  }
-
-  if (up.adapter === 'flat-mcp') {
+    result = await syncLingxingMeta(up);
+  } else if (up.adapter === 'flat-mcp') {
     // 扁平 MCP：直接 listTools 拿全部 + schema
-    return await syncFlatMcp(up);
+    result = await syncFlatMcp(up);
+  } else {
+    // 未知 adapter
+    throw new Error(`未知 adapter: ${up.adapter}`);
   }
-
-  // 未知 adapter
-  throw new Error(`未知 adapter: ${up.adapter}`);
+  // 同步后刷新 shop_scope_suggest（旧逻辑只在 legacy syncTools 里做，多上游同步后建议值不更新）
+  backfillShopScopes();
+  return result;
 }
 
 /** 扁平 MCP 同步（Sif/西柚/卖家精灵...）— 一步到位，不用 search 轮询 */
@@ -661,11 +721,13 @@ async function syncLingxingMeta(up: { id: string; name: string; url: string; api
 
 /** 同步单个 upstream（web API 用） */
 export async function syncUpstreamById(id: string): Promise<SyncResult> {
-  const up = getUpstream(id);
-  if (!up) throw new Error(`upstream ${id} 不存在`);
-  if (!up.active) throw new Error(`upstream ${id} 已停用`);
-  const r = await syncOneUpstream(up);
-  // 事务提交后通知一次（list_changed）
-  await notifyToolsChanged();
-  return r;
+  return runExclusiveSync('syncUpstreamById', async () => {
+    const up = getUpstream(id);
+    if (!up) throw new Error(`upstream ${id} 不存在`);
+    if (!up.active) throw new Error(`upstream ${id} 已停用`);
+    const r = await syncOneUpstream(up);
+    // 事务提交后通知一次（list_changed）
+    await notifyToolsChanged();
+    return r;
+  });
 }
